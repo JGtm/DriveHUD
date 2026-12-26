@@ -42,7 +42,12 @@ pub struct Checked {
     pub vtables: usize,
 }
 
-/// Checks the header's stamp and size.
+/// The most a port may have added behind the game's own image. larp-more-better 0.9 turns the game
+/// into an exe of its own: every section stays where it was, and the port's own go behind the last.
+const MOST_ADDED: u32 = 0x1000_0000;
+
+/// Checks the header's stamp and size. A larger image passes here: what counts is that the code
+/// DriveHUD uses is where it should be, which [`build`] checks address by address.
 pub fn header(timestamp: u32, size: u32) -> Result<(), String> {
     if timestamp != TIMESTAMP {
         return Err(format!(
@@ -50,7 +55,7 @@ pub fn header(timestamp: u32, size: u32) -> Result<(), String> {
             SUPPORTED.name
         ));
     }
-    if size != SIZE_OF_IMAGE {
+    if !(SIZE_OF_IMAGE..=SIZE_OF_IMAGE + MOST_ADDED).contains(&size) {
         return Err(format!(
             "unsupported game build: image size {size:#x} (DriveHUD knows {}, image size {SIZE_OF_IMAGE:#x})",
             SUPPORTED.name
@@ -121,7 +126,8 @@ pub fn build(base: usize, timestamp: u32, size: u32) -> Result<(Checked, Rewrite
     let delta = (base as u64).wrapping_sub(SUPPORTED.preferred_base);
     let (checked, seen) = loop {
         let mut seen = Rewrites::default();
-        match sites(&img, base as u64, delta, (base, size as usize), &mut seen) {
+        // The game's own part: a vtable slot aimed at what a port added behind it is a hook too.
+        match sites(&img, base as u64, delta, (base, SIZE_OF_IMAGE as usize), &mut seen) {
             Ok(c) => break (c, seen),
             Err(Mismatch::VtableSlot { slot, found })
                 if base as u64 != SUPPORTED.preferred_base
@@ -278,6 +284,11 @@ mod tests {
         assert!(header(TIMESTAMP, SIZE_OF_IMAGE).is_ok());
         assert!(header(TIMESTAMP + 1, SIZE_OF_IMAGE).unwrap_err().contains("timestamp"));
         assert!(header(TIMESTAMP, 0x1000).unwrap_err().contains("image size"));
+        // larp-more-better 0.9 puts sections of its own behind the game's.
+        assert!(header(TIMESTAMP, SIZE_OF_IMAGE + 0x20_0000).is_ok());
+        assert!(header(TIMESTAMP + 1, SIZE_OF_IMAGE + 0x20_0000).is_err());
+        assert!(header(TIMESTAMP, SIZE_OF_IMAGE - 0x1000).is_err());
+        assert!(header(TIMESTAMP, SIZE_OF_IMAGE + MOST_ADDED + 1).is_err());
     }
 
     #[test]
@@ -324,6 +335,32 @@ mod tests {
         let c = sites(&img, bases[0], 0, (0, 0), &mut Rewrites::default()).unwrap_or_else(|e| panic!("{}", describe(e, &img, m)));
         assert!(c.sites > 200 && c.vtables > 0, "{c:?}");
         assert!(!mem::executable_image(m + h.code.unwrap() as usize), "a resource mapping is not executable");
+    }
+
+    /// The game as larp-more-better 0.9 makes it, an exe of its own (`DRIVEHUD_NATIVE_EXE`, its
+    /// `larp.exe`): larger, with some of the game's functions jumping into the port's part. It is
+    /// told as the game, and everything DriveHUD uses is in its place.
+    #[test]
+    fn the_game_made_into_an_exe_of_its_own_passes() {
+        let Some(m) = std::env::var_os("DRIVEHUD_NATIVE_EXE").and_then(|p| super::super::tests::map_file(p.as_ref())) else {
+            println!("no DRIVEHUD_NATIVE_EXE: skipped");
+            return;
+        };
+        let h = mem::header(&mem::Mem(m)).expect("header");
+        assert!(h.pdb.as_deref().is_some_and(mem::is_game_pdb), "{h:?}");
+        assert!(h.size_of_image > SIZE_OF_IMAGE, "{h:?}");
+        header(h.timestamp, h.size_of_image).unwrap();
+        let img = MemImage { base: m, size: h.size_of_image as usize };
+        let v = &SUPPORTED.vtable_slots[0];
+        let base = u64::from_le_bytes(img.read(v.vtable + v.slot, 8).unwrap().try_into().unwrap()) - v.target as u64;
+        let mut seen = Rewrites::default();
+        let c = sites(&img, base, 0, (0, 0), &mut seen).unwrap_or_else(|e| panic!("{}", describe(e, &img, m)));
+        println!("{c:?}, {seen:?}, image {:#x}, base {base:#x}", h.size_of_image);
+        let job = game::INPUT_DISPATCH.site;
+        assert_eq!(img.read(job.rva, job.bytes.len()), Some(job.bytes), "the pad-input job");
+        for rva in super::super::iat::IAT_RVA {
+            assert!(img.read(rva, 8).is_some());
+        }
     }
 
     /// The rewrite of vodka's loader (`larp-loader/src/tls.rs`), over the bytes of a site.

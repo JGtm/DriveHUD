@@ -87,7 +87,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1, v0.9.0 and v0.9.1 and larp-more-better v0.8.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
+- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1, v0.9.0 and v0.9.1 and larp-more-better v0.8.1 and v0.9.0. Other forks that load mods from a `mods` folder should work too, but are not tested.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
 
@@ -103,7 +103,7 @@ DriveHUD works beside the other mods in the `mods` folder. These have been run t
 | [VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) | 1.1.0 | |
 | [Real Car Logos](https://github.com/robin00795/gta6-real-car-logos) | 1.6 | |
 
-Another mod that is not here will most likely work too, it has just not been tried. Does one of them not get along with DriveHUD? [Tell me](https://github.com/evaildev/vodka-evail/issues/new/choose).
+Another mod that is not here will most likely work too, it has just not been tried. Does one of them not get along with DriveHUD? [Tell me](https://github.com/evaildev/DriveHUD/issues/new/choose).
 
 **With x3GPS**: DriveHUD's *Route in HUD* follows the route x3GPS finds. When x3GPS shows its own arrows on the road (`arrows = 1` in `x3gps.ini`), they lead to the mark you set on the map, and DriveHUD's *Route in world* adds the pin at the goal and the arrows for the game's own routes, such as missions. There is never a double set of arrows.
 
@@ -112,7 +112,7 @@ Another mod that is not here will most likely work too, it has just not been tri
 ## Download (no building)
 
 1. Install vodka or [larp-more-better](https://github.com/larp-more-better/larp-more-better/releases) the normal way, and check that the game runs.
-2. Download the zip from this repository's [Releases](https://github.com/evaildev/vodka-evail/releases) and unzip it to a folder.
+2. Download the zip from this repository's [Releases](https://github.com/evaildev/DriveHUD/releases) and unzip it to a folder.
 3. Double-click **`install.cmd`**. It finds vodka and larp-more-better, or asks for the folder, and puts `drivehud.dll` in the `mods` folder there. Nothing else is changed.
 4. Start the game as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
@@ -126,12 +126,12 @@ Another mod that is not here will most likely work too, it has just not been tri
 
 - **From DriveHUD 1.x or Evail Speedometer** (which replaced `vodka.exe`): run `install.cmd` from the new download. It puts vodka's own `vodka.exe` back (from `vodka.exe.original`) and deletes `evail.bin`, which is not needed any more. Your settings and keys are kept.
 - **A new DriveHUD**: run `install.cmd` again, or replace `drivehud.dll` in the `mods` folder.
-- **A new vodka or larp-more-better**: nothing to do. DriveHUD stays in the `mods` folder and goes on working, as long as the game is the same build.
+- **A new vodka or larp-more-better**: usually nothing to do, DriveHUD stays in the `mods` folder. If it no longer shows after an update, get the newest DriveHUD. larp-more-better v0.9.0 needs DriveHUD v2.2.1 or newer.
 - **A new build of the game** needs a new DriveHUD. Until then DriveHUD stays out, the game runs as if it were not there, and a short note on the screen says so.
 
 ## If something does not work
 
-DriveHUD writes what it does in **`DriveHUD.log`**, in the `mods` folder. [Open an issue](https://github.com/evaildev/vodka-evail/issues/new/choose) and drag that file into the form: it answers most questions by itself. Take the file before you start the game again, since every start makes a new one.
+DriveHUD writes what it does in **`DriveHUD.log`**, in the `mods` folder. [Open an issue](https://github.com/evaildev/DriveHUD/issues/new/choose) and drag that file into the form: it answers most questions by itself. Take the file before you start the game again, since every start makes a new one.
 
 ## Build it yourself
 

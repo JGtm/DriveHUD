@@ -5,6 +5,10 @@
 //! port on the PC shares, through the game's own file calls. Where that folder is write-protected
 //! they were gone at the next start, and only the mod's own log said so (issue 15, v2.1.2). Now the
 //! newest of the two counts, and DriveHUD.log says which one was read and where they were saved.
+//!
+//! From larp-more-better v0.9.0 the game runs as the play folder's own `larp.exe`, so its "game's
+//! folder" is the play folder. What the versions before it kept beside the game's files is read
+//! where there is no copy yet ([`before`]).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,6 +44,26 @@ fn newest(places: &[PathBuf]) -> Option<(PathBuf, Vec<u8>)> {
     found.into_iter().max_by_key(|f| f.0).map(|(_, file, bytes)| (file, bytes))
 }
 
+/// The mod's own store in the folder of the game's files, for a port that starts the game from a
+/// folder of its own: `named` (the launcher's `LARP_GAME_DIR`), else the `larp-game-dir.txt` in `exe_dir`.
+fn before(exe_dir: &Path, named: Option<PathBuf>) -> Option<(PathBuf, Vec<u8>)> {
+    let game = named.filter(|d| !d.as_os_str().is_empty()).or_else(|| {
+        let text = std::fs::read_to_string(exe_dir.join("larp-game-dir.txt")).ok()?;
+        Some(PathBuf::from(text.trim())).filter(|d| !d.as_os_str().is_empty())
+    })?;
+    let file = game.join(r"mods\evail-speedometer\store.txt");
+    let bytes = std::fs::read(&file).ok().filter(|b| !b.is_empty())?;
+    Some((file, bytes))
+}
+
+/// What the mod gets beside its own store: the copy, else what an older version of the port kept.
+fn kept() -> Option<(PathBuf, Vec<u8>)> {
+    newest(&places()).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        before(exe.parent()?, std::env::var_os("LARP_GAME_DIR").map(PathBuf::from))
+    })
+}
+
 /// Whole or not at all: the bytes go to a file beside it, which then takes its place.
 fn put(folder: &Path, data: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
@@ -69,7 +93,7 @@ fn keep(places: &[PathBuf], data: &[u8]) -> Result<PathBuf, String> {
 /// # Safety
 /// `buf` must take `len` bytes.
 pub unsafe extern "C" fn read(buf: *mut u8, len: usize) -> isize {
-    let Some((file, bytes)) = newest(&places()) else { return -1 };
+    let Some((file, bytes)) = kept() else { return -1 };
     if bytes.len() > len {
         crate::log!("settings: {} is too large ({} bytes), left alone", file.display(), bytes.len());
         return -1;
@@ -84,7 +108,7 @@ pub extern "C" fn chose(from: i32) {
     match from {
         0 => crate::log!("settings: none kept yet"),
         1 => crate::log!("settings: read from the game's folder"),
-        _ => crate::log!("settings: read from the copy, {}", newest(&places()).map(|(f, _)| f.display().to_string()).unwrap_or_default()),
+        _ => crate::log!("settings: read from the copy, {}", kept().map(|(f, _)| f.display().to_string()).unwrap_or_default()),
     }
 }
 
@@ -148,6 +172,25 @@ mod tests {
         let why = keep(&at[..1], b"size\t125\n").unwrap_err();
         assert!(why.contains("one"), "{why}");
         assert!(keep(&[], b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_an_older_larp_kept_beside_the_game_is_found() {
+        let d = folder("before");
+        let (play, game) = (d.join("play"), d.join("game"));
+        let store = game.join(r"mods\evail-speedometer");
+        std::fs::create_dir_all(&play).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("store.txt"), b"style\t2\n").unwrap();
+        assert!(before(&play, None).is_none(), "a port that says nothing of the game's folder");
+        std::fs::write(play.join("larp-game-dir.txt"), format!("{}\n", game.display())).unwrap();
+        assert_eq!(before(&play, None).unwrap().1, b"style\t2\n");
+        assert_eq!(before(&play, Some(PathBuf::new())).unwrap().1, b"style\t2\n", "an empty name is none");
+        assert!(before(&play, Some(play.clone())).is_none(), "the launcher's word goes first");
+        assert_eq!(before(&d, Some(game.clone())).unwrap().0, store.join("store.txt"));
+        std::fs::write(store.join("store.txt"), b"").unwrap();
+        assert!(before(&play, None).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 

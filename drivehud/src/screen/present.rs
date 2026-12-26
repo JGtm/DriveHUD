@@ -838,6 +838,8 @@ enum Whose {
 fn whose_file(file: &str, module: usize) -> Whose {
     match file {
         "d3d12.dll" | "d3d12core.dll" | "d3d12sdklayers.dll" | "sl.interposer.dll" => Whose::Passed,
+        // The port, where the exe is the game itself (larp-more-better v0.9.0 and later).
+        crate::input::RUNTIME => Whose::App,
         _ if ["sl.", "nvngx", "_nvngx", "amd_fidelityfx", "ffx_", "libxe"].iter().any(|p| file.starts_with(p)) => Whose::Maker,
         _ => Whose::Layer(module),
     }
@@ -860,7 +862,7 @@ fn asked_by_the_app(frames: impl IntoIterator<Item = Whose>) -> bool {
     false
 }
 
-/// Whether the copy being made was asked for by the program itself (vodka.exe), and not by a
+/// Whether the copy being made was asked for by the program itself (vodka.exe, larp_runtime.dll), and not by a
 /// layer between it and the card: Streamline's frame generation copies the finished picture, the
 /// game's interface in it, into the swap chain's buffer, and a gauge drawn after that copy would
 /// lie over the interface.
@@ -1446,6 +1448,9 @@ mod tests {
         use Whose::*;
         let file = |f: &str| whose_file(f, 7);
         assert!(asked_by_the_app([Passed, Passed, App]));
+        // larp-more-better v0.9.0: its own library asks, more than one frame of it, the game under it.
+        assert!(asked_by_the_app([Passed, file("larp_runtime.dll"), file("larp_runtime.dll"), App]));
+        assert!(!asked_by_the_app([Passed, file("sl.dlss_g.dll"), file("larp_runtime.dll"), App]));
         assert!(asked_by_the_app([Passed, file("d3d12core.dll"), file("sl.interposer.dll"), App]));
         // ReShade's list, or another mod's hook, that hands the call on.
         assert!(asked_by_the_app([Passed, file("reshade64.dll"), App]));

@@ -8,4 +8,4 @@ exclude = ["mods"]
 version = "0.2.7"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/evaildev/vodka-evail"
+repository = "https://github.com/evaildev/DriveHUD"

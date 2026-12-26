@@ -11,7 +11,7 @@ Result: out\drivehud.dll. Put it in the mods folder of vodka (beside vodka.exe) 
 
 With -Release it makes the ready-made download as well: out\evail-drivehud-<Version>.zip with
 install.cmd, uninstall.cmd, files\drivehud.dll and files\setup.ps1.
-Run it from a folder outside your user folder (such as C:\vodka-evail): the DLL names the folder it
+Run it from a folder outside your user folder (such as C:\DriveHUD): the DLL names the folder it
 was built in, and the download is refused if that is your user folder.
 
 Needs: Rust (rustup, stable toolchain, target x86_64-pc-windows-msvc) and the Visual Studio Build
@@ -27,11 +27,11 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1
 
 .EXAMPLE
-.\build.ps1 -Release -Version v2.2.0
+.\build.ps1 -Release -Version v2.2.1
 #>
 param(
     [switch]$Release,
-    [string]$Version = 'v2.2.0'
+    [string]$Version = 'v2.2.1'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -106,7 +106,7 @@ if (-not $Release) {
 Step 'Making the download'
 # Your user folder (and so your Windows name) must not be in a program you share.
 $mine = Count-Path $dll $env:USERPROFILE
-if ($mine) { throw "drivehud.dll holds your user folder $mine times: build from a folder outside it (such as C:\vodka-evail)" }
+if ($mine) { throw "drivehud.dll holds your user folder $mine times: build from a folder outside it (such as C:\DriveHUD)" }
 "drivehud.dll: your user folder 0 times, this folder $(Count-Path $dll $here) times"
 $name = "evail-drivehud-$Version"
 $dir = Join-Path $out $name
@@ -134,7 +134,7 @@ other mods, and goes on working after an update.
 INSTALL
 1. Install vodka or larp-more-better, and check that the game runs.
    DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1 and v0.9.0 and
-   larp-more-better v0.8.1.
+   larp-more-better v0.8.1 and v0.9.0.
 2. Unzip this download to a folder, and double-click install.cmd.
    It finds vodka and larp-more-better (or asks for the folder) and puts drivehud.dll in the mods folder.
    Coming from DriveHUD 1.x? It also puts vodka's own vodka.exe back and deletes evail.bin.
@@ -153,7 +153,7 @@ TURN OFF OR REMOVE
 The launcher's Mods tab turns DriveHUD off and on. uninstall.cmd takes it out of the mods folder.
 
 IF SOMETHING DOES NOT WORK
-Send DriveHUD.log from the mods folder: https://github.com/evaildev/vodka-evail/issues/new/choose
+Send DriveHUD.log from the mods folder: https://github.com/evaildev/DriveHUD/issues/new/choose
 
 ABOUT THESE FILES
 install.cmd, uninstall.cmd  start files\setup.ps1, plain text you can read. It needs no administrator
@@ -161,7 +161,7 @@ install.cmd, uninstall.cmd  start files\setup.ps1, plain text you can read. It n
 files\drivehud.dll          DriveHUD, built from source with build.ps1 in the repository below.
                             It reads the game in memory: no game files are in this download.
 SHA256SUMS.txt              checksums of the files.
-Source, build script and licence (GPL-3.0-or-later): https://github.com/evaildev/vodka-evail
+Source, build script and licence (GPL-3.0-or-later): https://github.com/evaildev/DriveHUD
 MinHook (BSD-2-Clause) is built into drivehud.dll: LICENSE-MinHook.txt.
 Not affiliated with Rockstar Games or Take-Two Interactive.
 "@

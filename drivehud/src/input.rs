@@ -11,7 +11,8 @@
 //! that keeps keys from the game keeps them from DriveHUD too), and the pads with XInput and from
 //! what SDL answers vodka.
 //!
-//! larp-more-better reads the same ones; its `XInputGetState` is a delay import (`delay_slot`).
+//! larp-more-better reads the same ones; its `XInputGetState` is a delay import (`delay_slot`). Since
+//! its v0.9.0 the exe is the game itself, and `larp_runtime.dll` reads them (`reader`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -293,15 +294,28 @@ unsafe fn patch_import(base: usize, dll: &str, function: &str, detour: usize, ke
     }
 }
 
-/// Puts DriveHUD's functions in the port's executable's import slots. Once.
+/// The library that reads the keys, the mouse and the pads where the exe is the game itself
+/// (larp-more-better v0.9.0 and later).
+pub const RUNTIME: &str = "larp_runtime.dll";
+
+/// The module of the port that reads the keys, the mouse and the pads, and its name for the log.
+fn reader() -> (usize, String) {
+    let wide: Vec<u16> = RUNTIME.encode_utf16().chain([0]).collect();
+    // SAFETY: plain queries. The port loads its library before the mods and never lets it go.
+    let (runtime, exe) = unsafe { (GetModuleHandleW(wide.as_ptr()) as usize, GetModuleHandleW(std::ptr::null()) as usize) };
+    if runtime != 0 {
+        return (runtime, RUNTIME.into());
+    }
+    (exe, std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "the port".into()))
+}
+
+/// Puts DriveHUD's functions in the import slots of the port's module that reads the input. Once.
 pub fn start() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
-        // SAFETY: our own process's executable.
-        let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        let name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "the port".into());
+        let (exe, name) = reader();
         let put = |dll: &str, f: &str, detour: usize, keep: &AtomicUsize| {
-            // SAFETY: the executable is mapped; the detour has the function's signature.
+            // SAFETY: the module is mapped; the detour has the function's signature.
             match unsafe { patch_import(exe, dll, f, detour, keep) } {
                 Some(_) => {
                     crate::log!("input: {f} of {name} goes through DriveHUD");
@@ -335,10 +349,9 @@ pub fn hook_xinput_late() {
     if slot == 0 {
         return;
     }
-    // SAFETY: a slot of our own process's executable (`delay_slot`).
+    // SAFETY: a slot of the port's own module (`delay_slot`).
     unsafe {
-        let exe = GetModuleHandleW(std::ptr::null()) as usize;
-        if inside(exe, (*(slot as *const AtomicUsize)).load(Ordering::Acquire)) {
+        if inside(reader().0, (*(slot as *const AtomicUsize)).load(Ordering::Acquire)) {
             return;
         }
         XINPUT_LATE.store(0, Ordering::Release);

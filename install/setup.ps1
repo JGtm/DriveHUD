@@ -52,8 +52,9 @@ function Test-File([string]$folder, [string]$name) { Test-Path -LiteralPath (Joi
 # The port in `path` (a folder, or a file in it): what it is, its folder as shown, the folder the game
 # program is in, the mods folder DriveHUD goes in, and another one the port looks in too.
 #   vodka:            vodka.exe, there or in bin. It loads the mods folder beside vodka.exe.
-#   larp-more-better: larp-launcher.exe (or lmb.toml) with bin\larp.exe. It loads mods beside the
-#                     launcher first, then bin\mods.
+#   larp-more-better: larp-launcher.exe (or lmb.toml) with larp.exe beside it (0.9 and later; its
+#                     setup makes it from tools\larp-convert.exe) or in bin (up to 0.8). It loads the
+#                     mods folder beside the launcher; up to 0.8 bin\mods too.
 function Get-Port([string]$path) {
     if (-not $path) { return $null }
     $path = $path.Trim().Trim('"').TrimEnd('\')
@@ -69,8 +70,10 @@ function Get-Port([string]$path) {
     $up = if ((Split-Path -Leaf $path) -in 'bin', 'mods') { Split-Path -LiteralPath $path }
     foreach ($d in $path, $up) {
         if (-not $d -or -not (Test-Folder (Join-Path $d 'bin'))) { continue }
-        if (((Test-File $d 'larp-launcher.exe') -or (Test-File $d 'lmb.toml')) -and (Test-File $d 'bin\larp.exe')) {
-            return [pscustomobject]@{ Kind = 'lmb'; Name = 'larp-more-better'; Folder = $d; Game = (Join-Path $d 'bin'); Mods = (Join-Path $d 'mods'); Other = (Join-Path $d 'bin\mods') }
+        if (-not ((Test-File $d 'larp-launcher.exe') -or (Test-File $d 'lmb.toml'))) { continue }
+        $game = if ((Test-File $d 'larp.exe') -or (Test-File $d 'tools\larp-convert.exe')) { $d } elseif (Test-File $d 'bin\larp.exe') { Join-Path $d 'bin' }
+        if ($game) {
+            return [pscustomobject]@{ Kind = 'lmb'; Name = 'larp-more-better'; Folder = $d; Game = $game; Mods = (Join-Path $d 'mods'); Other = (Join-Path $d 'bin\mods') }
         }
     }
     $null
@@ -191,7 +194,7 @@ function Assert-NotRunning($port) {
     $names = if ($port.Kind -eq 'vodka') { 'vodka' } else { 'larp', 'larp-znver*', 'larp-alderlake*' }
     foreach ($p in @(Get-Process -Name $names -ErrorAction SilentlyContinue)) {
         $at = try { $p.Path } catch { $null }
-        if (-not $at -or (Split-Path -Parent $at) -eq $port.Game) { Stop-Here 'The game is running. Close it first, then run this again.' }
+        if (-not $at -or (Split-Path -Parent $at) -in $port.Game, $port.Folder, (Join-Path $port.Folder 'bin')) { Stop-Here 'The game is running. Close it first, then run this again.' }
     }
 }
 

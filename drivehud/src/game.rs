@@ -229,18 +229,20 @@ pub(crate) mod tests {
     /// per test run; `None` without the file.
     pub fn map_game_file() -> Option<usize> {
         static MAPPED: OnceLock<Option<usize>> = OnceLock::new();
-        *MAPPED.get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
-            let path = std::env::var_os("DRIVEHUD_GAME_EXE").map(std::path::PathBuf::from).unwrap_or_else(|| super::iat::GAME_EXE.into());
-            if !path.exists() {
-                return None;
-            }
-            use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: a NUL-terminated path; a resource mapping runs nothing.
-            let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) } as usize;
-            (h != 0).then_some(h & !3)
-        })
+        *MAPPED.get_or_init(|| map_file(&std::env::var_os("DRIVEHUD_GAME_EXE").map(std::path::PathBuf::from).unwrap_or_else(|| super::iat::GAME_EXE.into())))
+    }
+
+    /// Any such file, mapped the same way.
+    pub fn map_file(path: &std::path::Path) -> Option<usize> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
+        if !path.exists() {
+            return None;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; a resource mapping runs nothing.
+        let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE) } as usize;
+        (h != 0).then_some(h & !3)
     }
 
     /// The real job's bytes in the game file are as the game has them.
