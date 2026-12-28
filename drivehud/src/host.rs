@@ -98,6 +98,9 @@ const BESIDE: usize = 1772;
 /// edge of what is there in ten-thousandths of the height (0: nothing).
 const CORNER_ASK: usize = 1776;
 const CORNER_TOP: usize = 1780;
+/// Where the game's minimap ends (high half) and how wide the HUD is (2026-12-28, zrox `speedo::minimap`), in
+/// ten-thousandths of the HUD's height; 0 not known.
+const MINIMAP: usize = 1784;
 /// The hazard lights' bit in [`SPEED_FUNCS`], and half their blink.
 const HAZARD: u32 = 2;
 const BLINK: Duration = Duration::from_millis(420);
@@ -604,6 +607,7 @@ pub fn poll() {
     }
     crate::input::hook_sdl();
     crate::input::hook_xinput_late();
+    crate::input::look_again();
     let focused = crate::input::focused();
     let keys = if focused { crate::input::keys() } else { Vec::new() };
     let (pad_buttons, left_y) = crate::input::pad();
@@ -654,6 +658,7 @@ pub fn poll() {
     s.up_held = !open && (pad_buttons & UP != 0 || !keys.is_empty() && crate::bindings::now().holds("DpadUp", &keys));
     let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
     crate::screen::set_gauge_layout(word(LAYOUT).load(Ordering::Acquire));
+    crate::screen::set_minimap(word(MINIMAP).load(Ordering::Relaxed), crate::port_map::now());
     crate::screen::set_gauge_day(word(CLOCK).load(Ordering::Acquire).checked_sub(1).is_some_and(|m| MAP_DAY.contains(&m)));
 
     // The pad's chord: its d-pad down is not the menu's Down, and the game gets neither button

@@ -16,6 +16,7 @@ extern crate alloc;
 mod corner;
 mod functions;
 mod gauge;
+mod map;
 mod natives;
 mod route;
 mod vehicle_kinds;
@@ -146,6 +147,7 @@ fn register(m: &mut Mod) {
         let mut gauge = gauge::State::default();
         let mut route = route::State::default();
         let mut corner = corner::State::default();
+        let mut map = map::State::default();
         g.every(1, move |g| {
             let clean = CLEAN.load(Relaxed);
             let show = gauge::Show {
@@ -161,6 +163,7 @@ fn register(m: &mut Mod) {
                 zrox::speedo::show(None);
             }
             corner::step(g, &mut corner);
+            map::step(g, &mut map, show.on && PLACES[PLACE.load(Relaxed) % PLACES.len()].0 == zrox::speedo::BESIDE_MAP);
             Ok(Flow::Continue)
         });
         Ok(())

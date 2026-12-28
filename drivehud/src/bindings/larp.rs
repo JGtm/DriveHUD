@@ -78,7 +78,7 @@ pub fn files() -> Option<Vec<PathBuf>> {
     if !exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("larp")) {
         return None;
     }
-    if let Some(toml) = named_config(std::env::args_os().skip(1), std::env::var_os("LARP_CONFIG")) {
+    if let Some(toml) = config() {
         return Some(vec![toml]);
     }
     let bin = exe.parent()?;
@@ -89,6 +89,11 @@ pub fn files() -> Option<Vec<PathBuf>> {
         named.chain(beside).find(|p| p.is_file())
     };
     Some([find(&["LARP_BINDINGS_INI", "LARP_MNK_BINDINGS"], "bindings.ini"), find(&["LARP_CONTROLS_INI"], "controls.ini")].into_iter().flatten().collect())
+}
+
+/// The `lmb.toml` this program was started with.
+pub fn config() -> Option<PathBuf> {
+    named_config(std::env::args_os().skip(1), std::env::var_os("LARP_CONFIG"))
 }
 
 /// The `lmb.toml` the program was started with: `--config FILE`, or `LARP_CONFIG`.

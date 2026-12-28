@@ -12,6 +12,7 @@ mod hooks;
 pub mod host;
 pub mod input;
 pub mod log;
+pub mod port_map;
 pub mod screen;
 pub mod settings;
 

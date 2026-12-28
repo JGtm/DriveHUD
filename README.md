@@ -51,11 +51,11 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 - **Readable in races and phone calls**: while a race shows its lap, place and time in the lower right
   corner, or a call shows its card there, the speedometer stands whole right above them, and goes back
   down after it.
-- **Hidden in cutscenes**, in the pause menu, on the full map and while the screen is black, with the key panel.
+- **Hidden in cutscenes**, in the pause menu, on the full map, while the idle camera wanders and while the screen is black, with the key panel.
 - **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
 - **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
 - **km/h or mph**.
-- **Where and how big**: lower right (the default), lower middle, beside the minimap, lower left (for playing
+- **Where and how big**: lower right (the default), lower middle, beside the minimap (it follows the minimap's size), lower left (for playing
   with the minimap off) or right middle, at 80, 100, 125 or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
 - **Key panel** above the speedometer: an icon and a keycap for each vehicle function that has a
   key (high beams, hazard lights, windows, trunk, hood, lock, engine), lit while it is on, plus the
@@ -87,7 +87,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1, v0.9.0 and v0.9.1 and larp-more-better v0.8.1 and v0.9.0. Other forks that load mods from a `mods` folder should work too, but are not tested.
+- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1, v0.9.0 and v0.9.1 and larp-more-better v0.8.1, v0.9.0 and v0.9.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
 
@@ -100,6 +100,8 @@ DriveHUD works beside the other mods in the `mods` folder. These have been run t
 | [ViceHook](https://github.com/0x000NULL/vicehook) | 0.28.1 | |
 | [Kerosene](https://github.com/ACDevkit/Kerosene) | 0.14.2 | Its *Clean Recording Mode* is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
 | [x3GPS](https://github.com/Alexr03/x3GPS) | 0.3.1 | The two share the work, see below. |
+| [ViceX](https://github.com/DracoZs/ViceX) | 2.2.0 | Needs DriveHUD v2.2.2 or newer. Run beside DriveHUD alone, in larp-more-better v0.9.1. Its quick wheel is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
+| [VISE](https://github.com/letilav0/VISE) | 1.1.0 | Run in larp-more-better v0.9.1. |
 | [VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) | 1.1.0 | |
 | [Real Car Logos](https://github.com/robin00795/gta6-real-car-logos) | 1.6 | |
 

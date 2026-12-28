@@ -143,6 +143,13 @@ pub fn first_person(g: &Game<'_>) -> bool {
     unsafe { g.call_by_hash(0xE391_F2AC_5DB3_E2CB, &a, 1) }.is_some_and(|r| r.u64() & 0xFF != 0)
 }
 
+/// Whether the camera that wanders off when nobody plays for a while makes the picture
+/// (IS_CINEMATIC_IDLE_CAM_RENDERING, 2026-12-28). The game puts its own HUD away for it and draws bars.
+pub fn idle_camera(g: &Game<'_>) -> bool {
+    // SAFETY: it takes nothing.
+    unsafe { g.call_by_hash(0x7A1B_32DF_74B5_2D9A, &Args::new(), 1) }.is_some_and(|r| r.u64() & 0xFF != 0)
+}
+
 /// The colour with this name's hash, 0xRRGGBB (_GET_COLOR_FROM_NAME: red, green, blue and alpha as
 /// whole numbers to 255).
 pub fn color_from_name(g: &Game<'_>, name: u32) -> Option<u32> {

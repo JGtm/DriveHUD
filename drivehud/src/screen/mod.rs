@@ -10,6 +10,7 @@ pub mod present;
 pub mod rescue;
 
 use crate::draw::{ListMenu, gauge};
+use crate::port_map::Moved;
 use gpu::Gpu as Host;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -36,6 +37,10 @@ static SPEED_OUT_W: AtomicU32 = AtomicU32::new(0);
 /// The place and size of both (the menu's Position and Size rows) as the mod writes them
 /// ([`set_gauge_layout`]); 0: lower right, normal size.
 static SPEED_LAYOUT: AtomicU32 = AtomicU32::new(0);
+/// Where the game's minimap ends, as the mod in the game measured it ([`set_minimap`]); 0: not known.
+static MINIMAP: AtomicU32 = AtomicU32::new(0);
+/// How the port draws the minimap ([`Moved::word`]).
+static MOVED: AtomicU32 = AtomicU32::new(0);
 /// How many readings the gauge has been given, and how many times it was hidden (a picture begun
 /// before that is not kept).
 static SPEED_GIVEN: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +175,13 @@ pub fn set_gauge_layout(word: u32) {
         *number = next_number();
     }
     wake_gauge_drawer();
+}
+
+/// Where the game's minimap ends (the high half) and how wide the HUD it is in is, in ten-thousandths of that
+/// HUD's height; and how the port draws it.
+pub fn set_minimap(word: u32, moved: Moved) {
+    MINIMAP.store(word, Ordering::Relaxed);
+    MOVED.store(moved.word(), Ordering::Relaxed);
 }
 
 /// the mod's place on the screen (its Position row).
@@ -344,9 +356,10 @@ fn draw_newest_gauge(painter: &mut gauge::Painter) -> Option<Duration> {
 /// The gauge's distance from the edges, as the minimap's from the lower left (at 1440p).
 const EDGE_X: f32 = 42.7;
 const EDGE_Y: f32 = 37.3;
-/// Where the gauge begins beside the minimap, which ends at 598, with room for what the map shows on its
-/// edge (at 1440p).
-const BESIDE_MAP: f32 = 626.0;
+/// Where the large minimap ends (at 1440p; its normal size ends at 446), for as long as the mod in the game has
+/// not measured it, and the room beside it for what the map shows on its edge.
+const MAP_ENDS: f32 = 598.0;
+const MAP_GAP: f32 = 28.0;
 /// What a race shows in the corner, from the gauge's bottom line up, with room to spare (at 1440p;
 /// the lap, the place and the time are 254 tall).
 const RACE_TALL: f32 = 300.0;
@@ -362,6 +375,27 @@ fn gauge_bottom(height: u32, l: Layout) -> f32 {
     }
 }
 
+/// Where the gauge begins beside the minimap on an output `width` x `height`. The HUD fills the output, or as
+/// much of its middle as its shape allows (larp-more-better keeps it 16:9 on a wide screen, where it can
+/// draw the minimap elsewhere: `moved`).
+fn beside_map(width: u32, height: u32, minimap: u32, moved: Moved) -> f32 {
+    let (w, h) = (width as f32, height as f32);
+    let gap = MAP_GAP * h / 1440.0;
+    let [ends, wide] = [minimap >> 16, minimap & 0xFFFF].map(|n| n as f32 / 10_000.0);
+    if !(ends > 0.0 && wide > ends) {
+        return (MAP_ENDS * h / 1440.0 + gap).round();
+    }
+    let tall = h.min(w / wide);
+    let beside = (w - wide * tall) / 2.0;
+    let own = ends * tall + gap;
+    // On a screen of the HUD's own shape the port leaves the minimap where it is.
+    let Moved { edge, scale } = if beside >= 1.0 { moved } else { Moved::NOT };
+    let drawn = if edge { 0.0 } else { beside } + own * scale;
+    // Never left of where the game has it: larp-more-better (0.9.1) leaves the minimap's blurred back there,
+    // over whatever is behind it.
+    drawn.max(beside + own).round()
+}
+
 /// The left edge of a picture `w` wide in the gauge's column.
 fn column_x(width: u32, w: u32, height: u32, l: Layout) -> f32 {
     let k = height as f32 / 1440.0;
@@ -369,7 +403,7 @@ fn column_x(width: u32, w: u32, height: u32, l: Layout) -> f32 {
         Spot::LowerMiddle => (width as f32 - w as f32) / 2.0,
         Spot::LowerRight | Spot::RightMiddle => width as f32 - w as f32 - (EDGE_X * k).round(),
         Spot::LowerLeft => (EDGE_X * k).round(),
-        Spot::BesideMap => (BESIDE_MAP * k).round(),
+        Spot::BesideMap => beside_map(width, height, MINIMAP.load(Ordering::Relaxed), Moved::of(MOVED.load(Ordering::Relaxed))).min(width as f32 - w as f32),
     }
 }
 
@@ -664,6 +698,46 @@ mod tests {
                 let bottom = (1052.7 * k).round() as u32;
                 assert_eq!(gauge_menu_at((width, height), (w, h), l), (width - w - mx, bottom - h), "{width}x{height}");
             }
+        }
+    }
+
+    #[test]
+    fn beside_the_minimap_is_beside_the_one_there_is() {
+        // Its edge at 1440 lines, on a HUD so wide for its height.
+        let word = |ends: f32, wide: f32| (((ends / 1440.0 * 10_000.0).round() as u32) << 16) | (wide * 10_000.0).round() as u32;
+        let (hd, uw) = (16.0 / 9.0, 3440.0 / 1440.0);
+        let (home, edge) = (Moved::NOT, |scale: f32| Moved { edge: true, scale });
+        let sized = |scale: f32| Moved { edge: false, scale };
+        for (output, minimap, moved, at) in [
+            // Not measured: as it always was.
+            ((2560, 1440), 0, home, 626.0),
+            ((1920, 1080), 0, home, 470.0),
+            ((2560, 1440), word(598.0, hd), home, 626.0),
+            ((3840, 2160), word(598.0, hd), home, 939.0),
+            // The game's normal size (issue 22), on a wide screen too.
+            ((2560, 1440), word(446.0, hd), home, 474.0),
+            ((3440, 1440), word(446.0, uw), home, 474.0),
+            // A 16:9 HUD in the middle of a wide screen.
+            ((3440, 1440), word(446.0, hd), home, 440.0 + 474.0),
+            // The port draws the minimap at the screen's edge, or in another size (larp-more-better's F10).
+            // Its icons stick out more when it is larger, and its back stays behind.
+            ((3440, 1440), word(598.0, hd), sized(1.5), 440.0 + 939.0),
+            ((2560, 1080), word(598.0, hd), sized(1.25), 320.0 + 586.9),
+            ((3440, 1440), word(598.0, hd), sized(0.5), 440.0 + 626.0),
+            ((3440, 1440), word(446.0, hd), edge(1.0), 440.0 + 474.0),
+            ((2560, 1080), word(598.0, hd), edge(1.5), 320.0 + 469.5),
+            // Hardly wider than 16:9: past the back.
+            ((2700, 1440), word(598.0, hd), edge(1.5), 939.0),
+            // It does so only where the HUD leaves room beside it.
+            ((2560, 1440), word(598.0, hd), edge(1.5), 626.0),
+            ((3440, 1440), word(446.0, uw), edge(1.5), 474.0),
+            // A HUD of the screen's shape on 16:10.
+            ((2560, 1600), word(598.0, 1.6), home, 664.0 + 31.0),
+            // Nonsense.
+            ((2560, 1440), word(446.0, 0.2), home, 626.0),
+        ] {
+            let x = beside_map(output.0, output.1, minimap, moved);
+            assert!((x - at).abs() <= 1.0, "{output:?} {minimap:#x} {moved:?}: {x}, not {at}");
         }
     }
 

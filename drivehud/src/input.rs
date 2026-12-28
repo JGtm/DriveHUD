@@ -3,9 +3,13 @@
 //! vodka reads the keyboard with `GetAsyncKeyState`, the mouse with `GetRawInputData` and the pads
 //! with `SDL3.dll` (else `XInputGetState`). DriveHUD puts its own functions in vodka.exe's import
 //! slots for the first, second and fourth (calling what was there before: another mod's hook or
-//! Windows), and hooks SDL's two read functions in SDL3.dll. While its menu is open the game gets
+//! Windows), and in SDL3.dll's own table for SDL's two read functions. While its menu is open the game gets
 //! no keys, no mouse and pads at rest; while it is closed, only the keys that run rows, and what
 //! was held as the menu closed, are kept from it.
+//!
+//! Another mod may take the same slots after DriveHUD. One that calls on through what was there is
+//! left alone; one that calls Windows itself (ViceX) leaves DriveHUD out, and the game would get the
+//! keys DriveHUD's menu is steered with: DriveHUD then goes in front of it (`Through`).
 //!
 //! DriveHUD itself reads the keys through what was in the slot before (so a menu of another mod
 //! that keeps keys from the game keeps them from DriveHUD too), and the pads with XInput and from
@@ -14,6 +18,7 @@
 //! larp-more-better reads the same ones; its `XInputGetState` is a delay import (`delay_slot`). Since
 //! its v0.9.0 the exe is the game itself, and `larp_runtime.dll` reads them (`reader`).
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -42,10 +47,138 @@ static ALL_KEPT: AtomicBool = AtomicBool::new(false);
 static KEYS_KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PAD_KEPT: AtomicU32 = AtomicU32::new(0);
 
-/// What was in vodka's slots before ours.
-static GET_ASYNC: AtomicUsize = AtomicUsize::new(0);
-static GET_RAW: AtomicUsize = AtomicUsize::new(0);
-static XINPUT_GET: AtomicUsize = AtomicUsize::new(0);
+/// A function of Windows that the port calls by way of DriveHUD.
+///
+/// DriveHUD may stand in the slot more than once: another mod that goes in after it and calls Windows
+/// itself leaves it out, and it then goes in front of that one ([`Through::look`]). Should that mod
+/// call on through DriveHUD after all, the call comes back here on the same thread: it then goes on to
+/// what was in the slot one time earlier, down to what was there first, and never round and round.
+struct Through {
+    name: &'static str,
+    /// Which one this is (for `DEPTH`).
+    index: usize,
+    /// What was in the slot each time DriveHUD went in, the first one first, and how many.
+    kept: [AtomicUsize; Through::TIMES],
+    times: AtomicUsize,
+    /// The slot, once DriveHUD is in it.
+    slot: AtomicUsize,
+    /// Calls that came straight from the port or by way of another mod.
+    calls: AtomicU32,
+    /// As `look` last saw `calls`, and since when (0: DriveHUD stands in the slot).
+    seen: AtomicU32,
+    since: AtomicU64,
+}
+
+thread_local! {
+    /// How many calls of each `Through` this thread is in.
+    static DEPTH: [Cell<usize>; 3] = const { [const { Cell::new(0) }; 3] };
+}
+
+/// One call of a `Through` that is under way on this thread.
+struct Within(usize);
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d[self.0].set(d[self.0].get() - 1));
+    }
+}
+
+impl Through {
+    /// How often DriveHUD goes into a slot at most.
+    const TIMES: usize = 4;
+    /// How long the port must have called without DriveHUD hearing of it.
+    const LEFT_OUT_MS: u64 = 500;
+
+    const fn new(name: &'static str, index: usize) -> Self {
+        Self {
+            name,
+            index,
+            kept: [const { AtomicUsize::new(0) }; Self::TIMES],
+            times: AtomicUsize::new(0),
+            slot: AtomicUsize::new(0),
+            calls: AtomicU32::new(0),
+            seen: AtomicU32::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    /// How deep this thread is in this function already.
+    fn depth(&self) -> usize {
+        DEPTH.with(|d| d[self.index].get())
+    }
+
+    /// A call has come to DriveHUD's detour. One that DriveHUD made itself, by way of another mod, does
+    /// not count: it says nothing about where the port's calls go.
+    fn heard(&self) {
+        if self.depth() == 0 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Where a call goes on to from here (0: DriveHUD is not in yet), and the mark to hold meanwhile.
+    fn on(&self) -> (usize, Within) {
+        let depth = self.depth();
+        let times = self.times.load(Ordering::Acquire);
+        DEPTH.with(|d| d[self.index].set(depth + 1));
+        (self.kept[times.saturating_sub(1 + depth)].load(Ordering::Acquire), Within(self.index))
+    }
+
+    /// Puts `detour` in `slot`; whether it is in.
+    ///
+    /// # Safety
+    /// `slot` is a mapped module's, and stays; `detour` has its function's signature.
+    unsafe fn put(&self, slot: *mut usize, detour: usize) -> bool {
+        let times = self.times.load(Ordering::Acquire);
+        if times == Self::TIMES {
+            return false;
+        }
+        // SAFETY: the caller's slot.
+        let done = unsafe { swap_slot(slot, detour, |before| {
+            self.kept[times].store(before, Ordering::Release);
+            self.times.store(times + 1, Ordering::Release);
+        }) };
+        if done.is_none() {
+            return false;
+        }
+        self.since.store(0, Ordering::Relaxed);
+        self.slot.store(slot as usize, Ordering::Release);
+        true
+    }
+
+    /// Looks whether calls still come here, at `now` (ms), and goes in front of another function that
+    /// leaves DriveHUD out. Called at each poll.
+    fn look(&self, detour: usize, now: u64) {
+        let slot = self.slot.load(Ordering::Acquire);
+        if slot == 0 {
+            return;
+        }
+        // SAFETY: a slot DriveHUD is in, of a module that stays.
+        let there = unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.load(Ordering::Acquire);
+        if there == detour {
+            self.since.store(0, Ordering::Relaxed);
+            return;
+        }
+        let calls = self.calls.load(Ordering::Relaxed);
+        let since = self.since.load(Ordering::Relaxed);
+        if since == 0 || calls != self.seen.load(Ordering::Relaxed) {
+            self.seen.store(calls, Ordering::Relaxed);
+            self.since.store(now.max(1), Ordering::Relaxed);
+            return;
+        }
+        if now.saturating_sub(since) < Self::LEFT_OUT_MS {
+            return;
+        }
+        // SAFETY: as above.
+        if unsafe { self.put(slot as *mut usize, detour) } {
+            crate::log!("input: another mod took {} and left DriveHUD out: DriveHUD goes in front of it", self.name);
+        }
+    }
+}
+
+static GET_ASYNC: Through = Through::new("GetAsyncKeyState", 0);
+static GET_RAW: Through = Through::new("GetRawInputData", 1);
+static XINPUT_GET: Through = Through::new("XInputGetState", 2);
+/// What SDL's functions were before ours.
 static SDL_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static SDL_AXIS: AtomicUsize = AtomicUsize::new(0);
 
@@ -85,7 +218,9 @@ fn key_kept(vk: i32) -> bool {
 // ---- The detours ---------------------------------------------------------------------------
 
 unsafe extern "system" fn get_async_key_state(vk: i32) -> i16 {
-    if key_kept(vk) {
+    GET_ASYNC.heard();
+    // What DriveHUD itself asked for came round again through another mod: that is not the game.
+    if GET_ASYNC.depth() == 0 && key_kept(vk) {
         return 0;
     }
     below_key(vk)
@@ -93,7 +228,7 @@ unsafe extern "system" fn get_async_key_state(vk: i32) -> i16 {
 
 /// A key as what was in vodka's slot before ours says.
 fn below_key(vk: i32) -> i16 {
-    let f = GET_ASYNC.load(Ordering::Acquire);
+    let (f, _within) = GET_ASYNC.on();
     if f == 0 {
         // SAFETY: a plain query.
         return unsafe { GetAsyncKeyState(vk) };
@@ -103,8 +238,10 @@ fn below_key(vk: i32) -> i16 {
 }
 
 unsafe extern "system" fn get_raw_input_data(h: *mut c_void, command: u32, data: *mut c_void, size: *mut u32, header: u32) -> u32 {
+    GET_RAW.heard();
+    let (f, _within) = GET_RAW.on();
     // SAFETY: the function that was in the slot, with what it was given.
-    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32>(GET_RAW.load(Ordering::Acquire))(h, command, data, size, header) };
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32>(f)(h, command, data, size, header) };
     const RID_INPUT: u32 = 0x1000_0003;
     if ALL_KEPT.load(Ordering::Acquire) && command == RID_INPUT && !data.is_null() && r != u32::MAX && r as usize >= 48 {
         // RAWINPUTHEADER (24 bytes: type, size, device, wParam), then RAWMOUSE: flags (2), 2 of
@@ -125,8 +262,10 @@ unsafe extern "system" fn get_raw_input_data(h: *mut c_void, command: u32, data:
 }
 
 unsafe extern "system" fn xinput_get_state(slot: u32, state: *mut XINPUT_STATE) -> u32 {
+    XINPUT_GET.heard();
+    let (f, _within) = XINPUT_GET.on();
     // SAFETY: as above.
-    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32>(XINPUT_GET.load(Ordering::Acquire))(slot, state) };
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32>(f)(slot, state) };
     if r == 0 && !state.is_null() {
         // SAFETY: filled by the call.
         let pad = unsafe { &mut (*state).Gamepad };
@@ -171,8 +310,8 @@ unsafe extern "C" fn sdl_axis(pad: *mut c_void, axis: i32) -> i16 {
 
 // ---- Putting them in -----------------------------------------------------------------------
 
-/// Puts `detour` in `slot`; what was there before is in `keep` first, and returned.
-unsafe fn swap_slot(slot: *mut usize, detour: usize, keep: &AtomicUsize) -> Option<usize> {
+/// Puts `detour` in `slot`; `keep` gets what was there before the slot changes, and it is returned.
+unsafe fn swap_slot(slot: *mut usize, detour: usize, keep: impl Fn(usize)) -> Option<usize> {
     // SAFETY: the caller's slot is one of a mapped module's, and stays.
     unsafe {
         let mut old: PAGE_PROTECTION_FLAGS = 0;
@@ -184,7 +323,7 @@ unsafe fn swap_slot(slot: *mut usize, detour: usize, keep: &AtomicUsize) -> Opti
         let at = AtomicUsize::from_ptr(slot);
         let mut before = at.load(Ordering::Acquire);
         loop {
-            keep.store(before, Ordering::Release);
+            keep(before);
             match at.compare_exchange(before, detour, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(now) => before = now,
@@ -243,10 +382,9 @@ unsafe fn inside(base: usize, at: usize) -> bool {
     (base..base + size).contains(&at)
 }
 
-/// Puts `detour` in the import slot of `function` from `dll` of the module at `base`; what was
-/// there before is in `keep` before the slot changes (a call on another thread may reach the detour
-/// at once, and it calls on through `keep`). `None` if the module does not import it by name.
-unsafe fn patch_import(base: usize, dll: &str, function: &str, detour: usize, keep: &AtomicUsize) -> Option<usize> {
+/// The import slot of `function` from `dll` of the module at `base`. `None` if the module does not
+/// import it by name.
+unsafe fn import_slot(base: usize, dll: &str, function: &str) -> Option<*mut usize> {
     // SAFETY: the caller's module is mapped; every offset is read inside its headers' bounds as
     // the loader wrote them.
     unsafe {
@@ -283,7 +421,7 @@ unsafe fn patch_import(base: usize, dll: &str, function: &str, detour: usize, ke
                     if thunk & (1 << 63) == 0 {
                         let f = std::ffi::CStr::from_ptr((base + thunk as usize + 2) as *const std::ffi::c_char);
                         if f.to_bytes() == function.as_bytes() {
-                            return swap_slot((base + slots + 8 * i) as *mut usize, detour, keep);
+                            return Some((base + slots + 8 * i) as *mut usize);
                         }
                     }
                     i += 1;
@@ -314,17 +452,13 @@ pub fn start() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         let (exe, name) = reader();
-        let put = |dll: &str, f: &str, detour: usize, keep: &AtomicUsize| {
+        let put = |dll: &str, f: &str, detour: usize, through: &Through| {
             // SAFETY: the module is mapped; the detour has the function's signature.
-            match unsafe { patch_import(exe, dll, f, detour, keep) } {
-                Some(_) => {
-                    crate::log!("input: {f} of {name} goes through DriveHUD");
-                    true
-                }
-                None => {
-                    crate::log!("input: {name} does not import {f} from {dll}");
-                    false
-                }
+            match unsafe { import_slot(exe, dll, f) } {
+                None => crate::log!("input: {name} does not import {f} from {dll}"),
+                // SAFETY: as above.
+                Some(slot) if unsafe { through.put(slot, detour) } => crate::log!("input: {f} of {name} goes through DriveHUD"),
+                Some(_) => crate::log!("input: {f}'s slot in {name} could not be changed"),
             }
         };
         put("user32.dll", "GetAsyncKeyState", get_async_key_state as *const () as usize, &GET_ASYNC);
@@ -355,10 +489,62 @@ pub fn hook_xinput_late() {
             return;
         }
         XINPUT_LATE.store(0, Ordering::Release);
-        match swap_slot(slot as *mut usize, xinput_get_state as *const () as usize, &XINPUT_GET) {
-            Some(_) => crate::log!("input: XInputGetState goes through DriveHUD"),
-            None => crate::log!("input: XInputGetState's slot could not be changed"),
+        if XINPUT_GET.put(slot as *mut usize, xinput_get_state as *const () as usize) {
+            crate::log!("input: XInputGetState goes through DriveHUD");
+        } else {
+            crate::log!("input: XInputGetState's slot could not be changed");
         }
+    }
+}
+
+/// Looks whether the port's reading still comes by DriveHUD (`Through::look`). Called at each poll.
+pub fn look_again() {
+    let now = ms();
+    GET_ASYNC.look(get_async_key_state as *const () as usize, now);
+    GET_RAW.look(get_raw_input_data as *const () as usize, now);
+    XINPUT_GET.look(xinput_get_state as *const () as usize, now);
+}
+
+/// The cell of SDL's own table that its exported function at `at` jumps through: `jmp [rip+..]`, with
+/// or without the prefix a compiler gives a tail call.
+unsafe fn sdl_cell(at: usize) -> Option<*mut usize> {
+    // SAFETY: an exported function of a loaded module.
+    let b = unsafe { std::slice::from_raw_parts(at as *const u8, 7) };
+    let skip = usize::from(b[0] == 0x48);
+    if b[skip..skip + 2] != [0xFF, 0x25] {
+        return None;
+    }
+    let off = i32::from_le_bytes(b[skip + 2..skip + 6].try_into().unwrap());
+    let cell = (at + skip + 6).wrapping_add_signed(off as isize);
+    cell.is_multiple_of(8).then_some(cell as *mut usize)
+}
+
+/// Puts `detour` in front of SDL's exported function at `at`, in the module at `sdl`. In SDL's table
+/// where that still leads to SDL's own function: the exported function's code stays SDL's then, by
+/// which other mods find the table (ViceX, to keep its menu's buttons from the game). Else in its code:
+/// a mod that is in the table already may put itself in there again and again, and the two would call
+/// each other without end.
+unsafe fn hook_sdl_function(sdl: usize, at: usize, detour: usize, keep: &AtomicUsize) -> Result<&'static str, String> {
+    // SAFETY: SDL's module and function, as the caller says.
+    unsafe {
+        if let Some(cell) = sdl_cell(at)
+            && inside(sdl, cell as usize)
+        {
+            let own = AtomicUsize::from_ptr(cell).load(Ordering::Acquire);
+            if inside(sdl, own) {
+                let mut old: PAGE_PROTECTION_FLAGS = 0;
+                if VirtualProtect(cell.cast(), 8, PAGE_READWRITE, &mut old) != 0 {
+                    keep.store(own, Ordering::Release);
+                    let done = AtomicUsize::from_ptr(cell).compare_exchange(own, detour, Ordering::AcqRel, Ordering::Acquire);
+                    let mut was = 0;
+                    VirtualProtect(cell.cast(), 8, old, &mut was);
+                    if done.is_ok() {
+                        return Ok("in SDL's table");
+                    }
+                }
+            }
+        }
+        crate::hooks::hook(at as *mut c_void, detour as *mut c_void, keep).map(|()| "in its code")
     }
 }
 
@@ -376,6 +562,14 @@ pub fn hook_sdl() {
         return;
     }
     DONE.store(true, Ordering::Relaxed);
+    // SDL fills its table at the first call of any of its functions, and would write over what
+    // stands there by then: one that only tells the version, first.
+    // SAFETY: SDL's own function, `int SDL_GetVersion(void)`, for any thread at any time.
+    unsafe {
+        if let Some(version) = GetProcAddress(sdl, c"SDL_GetVersion".as_ptr().cast()) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn() -> i32>(version)();
+        }
+    }
     for (f, detour, keep) in [(c"SDL_GetGamepadButton", sdl_button as *const () as usize, &SDL_BUTTON), (c"SDL_GetGamepadAxis", sdl_axis as *const () as usize, &SDL_AXIS)] {
         // SAFETY: a loaded module and a terminated name.
         let Some(at) = (unsafe { GetProcAddress(sdl, f.as_ptr().cast()) }) else {
@@ -383,10 +577,8 @@ pub fn hook_sdl() {
             continue;
         };
         // SAFETY: SDL's own function, and ours has its signature.
-        match unsafe { crate::hooks::hook(at as *mut c_void, detour as *mut c_void, keep) } {
-            Ok(()) => {
-                crate::log!("input: {} hooked", f.to_string_lossy());
-            }
+        match unsafe { hook_sdl_function(sdl as usize, at as usize, detour, keep) } {
+            Ok(how) => crate::log!("input: {} hooked {how}", f.to_string_lossy()),
             Err(e) => crate::log!("input: {} not hooked: {e}", f.to_string_lossy()),
         }
     }
@@ -502,7 +694,10 @@ mod tests {
     #[test]
     fn a_pad_is_kept_from_the_game_and_read_all_the_same() {
         let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
-        XINPUT_GET.store(made_up_pad as *const () as usize, Ordering::Release);
+        let mut slot = made_up_pad as *const () as usize;
+        // SAFETY: the test's own slot.
+        assert!(unsafe { XINPUT_GET.put(&mut slot, xinput_get_state as *const () as usize) } && slot == xinput_get_state as *const () as usize);
+        XINPUT_GET.slot.store(0, Ordering::Release);
         SDL_BUTTON.store(made_up_button as *const () as usize, Ordering::Release);
         SDL_AXIS.store(made_up_axis as *const () as usize, Ordering::Release);
         let game = |slot| {
@@ -564,7 +759,7 @@ mod tests {
             let kept = AtomicUsize::new(0);
             let slot = (base + 0x608) as *mut usize;
             *slot = 0x7777;
-            assert_eq!(swap_slot(slot, 0x1234, &kept), Some(0x7777));
+            assert_eq!(swap_slot(slot, 0x1234, |v| kept.store(v, Ordering::Relaxed)), Some(0x7777));
             assert_eq!((*slot, kept.load(Ordering::Relaxed)), (0x1234, 0x7777));
         }
     }
@@ -581,13 +776,156 @@ mod tests {
         // SAFETY: our own executable.
         let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
         // SAFETY: as above; the slot gets its own value back at once.
-        let before = unsafe { patch_import(exe, "kernel32.dll", "GetCurrentProcessId", hands_on as usize, &KEEP) };
-        if let Some(b) = before {
+        let slot = unsafe { import_slot(exe, "kernel32.dll", "GetCurrentProcessId") };
+        if let Some(slot) = slot {
+            // SAFETY: as above.
+            let b = unsafe { swap_slot(slot, hands_on as *const () as usize, |v| KEEP.store(v, Ordering::Release)) }.unwrap();
             assert_eq!(KEEP.load(Ordering::Relaxed), b, "kept before the slot changed");
-            let last = AtomicUsize::new(0);
-            let again = unsafe { patch_import(exe, "kernel32.dll", "GetCurrentProcessId", b, &last) };
-            assert_eq!(again, Some(hands_on as usize));
+            let again = unsafe { swap_slot(slot, b, |_| {}) };
+            assert_eq!(again, Some(hands_on as *const () as usize));
         }
-        assert_eq!(unsafe { patch_import(exe, "nothere.dll", "Nothing", 1, &AtomicUsize::new(0)) }, None);
+        assert_eq!(unsafe { import_slot(exe, "nothere.dll", "Nothing") }, None);
+    }
+
+    // ---- Another mod in the same slot --------------------------------------------------------
+
+    /// The port's slot in these tests, what DriveHUD's function does in them (a key it keeps gives 0),
+    /// and the others.
+    static PORT: AtomicUsize = AtomicUsize::new(0);
+    static OURS: Through = Through::new("Test", 0);
+    static OTHER_BEFORE: AtomicUsize = AtomicUsize::new(0);
+    type Read = unsafe extern "system" fn(i32) -> i16;
+
+    unsafe extern "system" fn windows(vk: i32) -> i16 {
+        vk as i16
+    }
+    unsafe extern "system" fn ours(vk: i32) -> i16 {
+        OURS.heard();
+        if OURS.depth() == 0 && vk == 7 {
+            return 0;
+        }
+        we_read(vk)
+    }
+    /// As DriveHUD reads the keys for itself, at each poll.
+    fn we_read(vk: i32) -> i16 {
+        let (f, _within) = OURS.on();
+        assert!(OURS.depth() < 10, "round and round");
+        // SAFETY: the functions of these tests.
+        unsafe { std::mem::transmute::<usize, Read>(f)(vk) }
+    }
+    /// As ViceX: Windows itself, whatever was there; keeps key 5.
+    unsafe extern "system" fn leaves_out(vk: i32) -> i16 {
+        // SAFETY: as above.
+        if vk == 5 { 0 } else { unsafe { windows(vk) } }
+    }
+    /// As most mods: what was there; keeps key 6.
+    unsafe extern "system" fn calls_on(vk: i32) -> i16 {
+        // SAFETY: as above.
+        if vk == 6 { 0 } else { unsafe { std::mem::transmute::<usize, Read>(OTHER_BEFORE.load(Ordering::Acquire))(vk) } }
+    }
+    fn port_reads(vk: i32) -> i16 {
+        // SAFETY: as above.
+        unsafe { std::mem::transmute::<usize, Read>(PORT.load(Ordering::Acquire))(vk) }
+    }
+
+    #[test]
+    fn another_mod_in_the_same_slot() {
+        let me = ours as *const () as usize;
+        PORT.store(windows as *const () as usize, Ordering::Release);
+        // SAFETY: the tests' own slot.
+        assert!(unsafe { OURS.put(PORT.as_ptr(), me) });
+        assert_eq!((port_reads(7), port_reads(5), port_reads(6)), (0, 5, 6));
+        OURS.look(me, 1000);
+        assert_eq!(OURS.since.load(Ordering::Relaxed), 0, "in the slot: nothing to look at");
+
+        // One that calls on: the calls still come here, however long it takes.
+        OTHER_BEFORE.store(PORT.swap(calls_on as *const () as usize, Ordering::AcqRel), Ordering::Release);
+        for t in 0..100 {
+            assert_eq!((port_reads(7), port_reads(5), port_reads(6)), (0, 5, 0));
+            OURS.look(me, 1000 + 100 * t);
+        }
+        assert_eq!(PORT.load(Ordering::Relaxed), calls_on as *const () as usize, "left alone");
+
+        // The port reads nothing for a while (its window is behind): DriveHUD goes in front though
+        // that one calls on. Nothing goes round and round, and each still keeps its key.
+        OURS.look(me, 11_000);
+        OURS.look(me, 11_399);
+        assert_ne!(PORT.load(Ordering::Relaxed), me, "not at once");
+        OURS.look(me, 11_400);
+        assert_eq!(PORT.load(Ordering::Relaxed), me);
+        assert_eq!((port_reads(7), port_reads(5), port_reads(6), port_reads(8)), (0, 5, 0, 8));
+
+        // One that leaves DriveHUD out: DriveHUD goes in front of it.
+        PORT.store(leaves_out as *const () as usize, Ordering::Release);
+        assert_eq!(port_reads(7), 7, "the game gets what DriveHUD keeps");
+        for t in 0..10 {
+            port_reads(7);
+            // DriveHUD's own reading goes on meanwhile: that is not the port's.
+            assert_eq!(we_read(7), 7);
+            OURS.look(me, 30_000 + 100 * t);
+        }
+        assert_eq!(PORT.load(Ordering::Relaxed), me);
+        assert_eq!((port_reads(7), port_reads(5), port_reads(8)), (0, 0, 8));
+
+        // Not for ever: two that both want to be in front would go on.
+        for round in 0..5u64 {
+            PORT.store(leaves_out as *const () as usize, Ordering::Release);
+            for t in 0..10 {
+                OURS.look(me, 40_000 + 2000 * round + 100 * t);
+            }
+        }
+        assert_eq!(OURS.times.load(Ordering::Relaxed), Through::TIMES);
+        assert_eq!(PORT.load(Ordering::Relaxed), leaves_out as *const () as usize);
+        assert_eq!(OURS.depth(), 0);
+    }
+
+    /// The SDL3.dll of the larp-more-better here (or `DRIVEHUD_SDL`): hooked in its table, its code as it
+    /// was; where another mod is in the table already, in its code.
+    #[test]
+    fn sdls_code_stays_sdls() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let path = std::env::var("DRIVEHUD_SDL").unwrap_or_else(|_| r"SDL3.dll".into());
+        if !std::path::Path::new(&path).exists() {
+            println!("no SDL3.dll: skipped");
+            return;
+        }
+        static BUTTON: AtomicUsize = AtomicUsize::new(0);
+        static AXIS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn button(pad: *mut c_void, b: i32) -> bool {
+            // SAFETY: SDL's own.
+            b == 3 || unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, i32) -> bool>(BUTTON.load(Ordering::Acquire))(pad, b) }
+        }
+        unsafe extern "C" fn axis(_: *mut c_void, _: i32) -> i16 {
+            77
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        // SAFETY: SDL's library; its functions take a null pad (and say no).
+        unsafe {
+            let sdl = LoadLibraryW(wide.as_ptr());
+            assert!(!sdl.is_null());
+            let of = |n: &std::ffi::CStr| GetProcAddress(sdl, n.as_ptr().cast()).unwrap() as usize;
+            let version: unsafe extern "C" fn() -> i32 = std::mem::transmute(of(c"SDL_GetVersion"));
+            assert!(version() > 3_000_000);
+            let (b_at, a_at) = (of(c"SDL_GetGamepadButton"), of(c"SDL_GetGamepadAxis"));
+            let code = |at: usize| std::slice::from_raw_parts(at as *const u8, 16).to_vec();
+            let (b_code, a_code) = (code(b_at), code(a_at));
+            let b: unsafe extern "C" fn(*mut c_void, i32) -> bool = std::mem::transmute(b_at);
+            let a: unsafe extern "C" fn(*mut c_void, i32) -> i16 = std::mem::transmute(a_at);
+            assert_eq!(hook_sdl_function(sdl as usize, b_at, button as *const () as usize, &BUTTON), Ok("in SDL's table"));
+            assert_eq!(code(b_at), b_code);
+            assert!(b(std::ptr::null_mut(), 3) && !b(std::ptr::null_mut(), 2));
+            // The table's cell for the axes holds another mod's function by now.
+            let cell = sdl_cell(a_at).unwrap();
+            unsafe extern "C" fn theirs(_: *mut c_void, _: i32) -> i16 {
+                5
+            }
+            assert!(swap_slot(cell, theirs as *const () as usize, |_| {}).is_some());
+            assert_eq!(a(std::ptr::null_mut(), 0), 5);
+            assert_eq!(hook_sdl_function(sdl as usize, a_at, axis as *const () as usize, &AXIS), Ok("in its code"));
+            assert_ne!(code(a_at), a_code);
+            assert_eq!(a(std::ptr::null_mut(), 0), 77);
+            let on: unsafe extern "C" fn(*mut c_void, i32) -> i16 = std::mem::transmute(AXIS.load(Ordering::Acquire));
+            assert_eq!(on(std::ptr::null_mut(), 0), 5, "and on to the other mod's");
+        }
     }
 }

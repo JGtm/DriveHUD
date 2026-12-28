@@ -5,11 +5,11 @@
 //!
 //! 1. waits for the game's image (`find`): vodka loads the mods before it maps the game;
 //! 2. checks it is build 1.0.2.1, every game address Z-ROX uses, as `zrox-patch` checks the file
-//!    (`check`), and how the pad-input job starts: as the game has it, or with another mod's jump
-//!    on it that DriveHUD can go in front of (`patch::classify`);
+//!    (`check`), and how the pad-input job looks: as the game has it, or with other mods' jumps on it
+//!    that DriveHUD can live with (`patch::classify`);
 //! 3. stands down when the shared page is there already (an older vodka.exe with `evail.bin`);
 //! 4. loads the mod built into drivehud.dll and fills its link block (`link`);
-//! 5. makes the shared page (`page`) and puts the hook on the pad-input job (`patch`), from where
+//! 5. makes the shared page (`page`) and puts the hook in the pad-input job (`patch`), from where
 //!    the mod runs, about 30 times a second.
 //!
 //! Anything unexpected before step 5 changes nothing in the game: the reason goes to the log and
@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zrox_layout::game::{INPUT_DISPATCH, SUPPORTED};
-use zrox_layout::{HookKind, IMPORT_COUNT};
+use zrox_layout::IMPORT_COUNT;
 
 pub use link::{QueueAction, Unload};
 pub use page::{MAGIC, PAGE, PAGE_SIZE};
@@ -50,11 +50,11 @@ pub struct Attached {
     pub size: usize,
     /// Its module's file name (`larp-image-<hash>.dll` in vodka).
     pub module: String,
-    /// The pad-input job, the relay DriveHUD put in front of it, and the trampoline that runs it.
+    /// The pad-input job, the relay its call goes to now, and where that call went before.
     pub site: usize,
     pub relay: usize,
-    pub tramp: usize,
-    /// Another mod that rode the job before DriveHUD came, in words (`None`: it was free).
+    pub resume: usize,
+    /// Another mod that was in the job before DriveHUD came, in words (`None`: it was free).
     pub rider: Option<String>,
     /// The mod: where Windows loaded it, and from where.
     pub mod_base: usize,
@@ -70,14 +70,14 @@ impl Attached {
     /// One line for the log.
     pub fn describe(&self) -> String {
         format!(
-            "game {} at {:#x}; mod {} at {:#x}; hook at game+{:#x} via {:#x}{}; page {:#x}",
+            "game {} at {:#x}; mod {} at {:#x}; hook in game+{:#x} via {:#x}{}; page {:#x}",
             self.module,
             self.base,
             self.mod_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             self.mod_base,
             self.site - self.base,
             self.relay,
-            if self.rider.is_some() { ", in front of another mod" } else { "" },
+            if self.rider.is_some() { ", beside another mod" } else { "" },
             self.page
         )
     }
@@ -130,23 +130,17 @@ fn steps() -> Result<Attached, String> {
 
     let site_rva = INPUT_DISPATCH.site.rva;
     let orig = INPUT_DISPATCH.site.bytes;
-    let HookKind::Prologue { len } = INPUT_DISPATCH.kind else {
-        return Err("internal: the pad-input hook is not a prologue hook".into());
-    };
-    let len = len as usize;
     let site = base + site_rva as usize;
     let seen = mem::bytes(site, orig.len()).ok_or("the pad-input job is not readable")?.to_vec();
-    let state = patch::classify(site, &seen, orig, len).ok_or_else(|| {
+    let state = patch::classify(site, &seen, orig).ok_or_else(|| {
         let hex: Vec<String> = seen.iter().map(|b| format!("{b:02x}")).collect();
         format!(
-            "the pad-input job at game+{site_rva:#x} starts {}: neither the game's code nor a mod DriveHUD can go in front of",
+            "the pad-input job at game+{site_rva:#x} is {}: neither the game's code nor that with another mod DriveHUD can live with",
             hex.join(" ")
         )
     })?;
-    if let patch::State::Ridden { to, .. } = state
-        && !mem::executable(to)
-    {
-        return Err(format!("the pad-input job jumps to {to:#x}, which is not code (another mod went away?)"));
+    if !mem::executable(state.calls) {
+        return Err(format!("the pad-input job calls {:#x}, which is not code (another mod went away?)", state.calls));
     }
     crate::log!("game: the pad-input job at game+{site_rva:#x} is {}", state.describe());
 
@@ -164,7 +158,7 @@ fn steps() -> Result<Attached, String> {
 
     // Above 4 GB when the game lies high (as vodka maps it); only an image mapped low (a port that
     // keeps its preferred base when that is taken) gets a block below.
-    let made = patch::Block::make(site, m.entry, state, orig, len, patch::FLOOR).or_else(|_| patch::Block::make(site, m.entry, state, orig, len, patch::BLOCK));
+    let made = patch::Block::make(site, m.entry, patch::FLOOR).or_else(|_| patch::Block::make(site, m.entry, patch::BLOCK));
     let block = match made {
         Ok(b) => b,
         Err(e) => {
@@ -172,12 +166,12 @@ fn steps() -> Result<Attached, String> {
             return Err(e);
         }
     };
-    crate::log!("game: relay at {:#x}, trampoline at {:#x}", block.relay(), block.tramp());
+    crate::log!("game: relay at {:#x}, then on to {:#x}", block.relay(), state.calls);
 
     if let Some(keep) = m.host_store {
         keep(crate::settings::read, crate::settings::write, crate::settings::chose);
     }
-    let values = link::values(base, h.timestamp, block.tramp(), &config);
+    let values = link::values(base, h.timestamp, state.calls, &config);
     if let Err(e) = link::fill(&m, &values) {
         block.free();
         m.release();
@@ -192,13 +186,13 @@ fn steps() -> Result<Attached, String> {
     }
     crate::log!("game: shared page made at {PAGE:#x} (version {}: DriveHUD draws)", page::HOST_DRAWS);
 
-    if let Err(e) = patch::install(site, &block, &seen, len) {
+    if let Err(e) = patch::install(site, &block, &seen) {
         page::free();
         block.free();
         m.release();
         return Err(e);
     }
-    crate::log!("game: hook in on the pad-input job (no thread halted)");
+    crate::log!("game: hook in at the pad-input job's call (its start left as it was, no thread halted)");
 
     let a = Attached {
         base,
@@ -206,11 +200,8 @@ fn steps() -> Result<Attached, String> {
         module: f.module,
         site,
         relay: block.relay(),
-        tramp: block.tramp(),
-        rider: match state {
-            patch::State::Free => None,
-            other => Some(other.describe()),
-        },
+        resume: state.calls,
+        rider: state.shared().then(|| state.describe()),
         mod_base: m.base,
         mod_path: m.path,
         page: PAGE,
@@ -251,7 +242,9 @@ pub(crate) mod tests {
         let Some(base) = map_game_file() else { return };
         let site = zrox_layout::game::INPUT_DISPATCH.site;
         let seen = super::mem::bytes(base + site.rva as usize, site.bytes.len()).unwrap();
-        assert_eq!(super::patch::classify(base + site.rva as usize, seen, site.bytes, 7), Some(super::patch::State::Free));
+        let state = super::patch::classify(base + site.rva as usize, seen, site.bytes).unwrap();
+        assert!(!state.shared());
+        assert_eq!(state.calls, base + 0x04FB_D310);
     }
 
     /// Tests that use the shared page's fixed address or load the mod take turns.
@@ -290,15 +283,18 @@ pub(crate) mod tests {
         assert_eq!(a.site, module + INPUT_DISPATCH.site.rva as usize);
         assert!(a.rider.is_none());
         assert_eq!(a.page, PAGE);
-        // The job: jmp rel32 to the relay, int3 int3, then the job's own code.
-        let now = mem::bytes(a.site, 23).unwrap();
-        assert_eq!(patch::classify(a.site, now, INPUT_DISPATCH.site.bytes, 7), Some(patch::State::Ridden { to: a.relay, filler: patch::Filler::Int3 }));
-        // The relay goes to the mod's hook entry, the trampoline runs the job's 7 bytes and goes back.
-        let u = patch::unpack(mem::bytes(a.relay, patch::TRAMP_AT + 7 + 14).unwrap()).unwrap();
-        assert_eq!(u.moved, &INPUT_DISPATCH.site.bytes[..7]);
-        assert_eq!(u.then, a.site + 7);
-        assert!(mem::executable(a.relay) && mem::executable(u.entry));
-        assert!(u.entry > a.mod_base && u.entry < a.mod_base + 0x100_0000);
+        // The job as the game has it up to its call, which goes to the relay.
+        let now = mem::bytes(a.site, patch::CALL_END).unwrap();
+        assert_eq!(now[..=patch::CALL_AT], INPUT_DISPATCH.site.bytes[..=patch::CALL_AT]);
+        assert_eq!(patch::classify(a.site, now, INPUT_DISPATCH.site.bytes), Some(patch::State { calls: a.relay, aimed: true, ridden: false }));
+        // The step before it, which calls the job, and the job's start: how other mods find the place.
+        let step = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x07, 0, 0, 0, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        assert_eq!(mem::bytes(a.site - step.len(), step.len()), Some(&step[..]));
+        // The relay goes to the mod's hook entry, and that on to the game's function.
+        let entry = patch::unpack(mem::bytes(a.relay, patch::RELAY).unwrap()).unwrap();
+        assert_eq!(a.resume, module + 0x04FB_D310);
+        assert!(mem::executable(a.relay) && mem::executable(entry));
+        assert!(entry > a.mod_base && entry < a.mod_base + 0x100_0000);
         // The mod's link block, filled.
         // SAFETY: the mod's export.
         let link = unsafe { zrox_rt::hot::find_export(a.mod_base, zrox_layout::LINK_EXPORT) }.unwrap();
@@ -307,7 +303,7 @@ pub(crate) mod tests {
         use zrox_layout::link_offsets as lo;
         assert_eq!(u32::from_le_bytes(block[lo::LINKED..lo::LINKED + 4].try_into().unwrap()), 1);
         assert_eq!(u64_at(lo::GAME_BASE), module as u64);
-        assert_eq!(u64_at(lo::HOOK_RESUME), a.tramp as u64);
+        assert_eq!(u64_at(lo::HOOK_RESUME), a.resume as u64);
         assert_eq!(u64_at(lo::IMPORTS), (module + 0x067948f0) as u64);
         // The page.
         assert_eq!(page::word(0).load(Ordering::Acquire), MAGIC);

@@ -1,22 +1,26 @@
-//! The hook on the game's pad-input job (`Cheat_ProcessPadInput`, game+0x1BAE8B0), which runs about
+//! The hook in the game's pad-input job (`Cheat_ProcessPadInput`, game+0x1BAE8B0), which runs about
 //! 30 times a second on the game's worker threads and is where the Z-ROX runtime does its work.
 //!
-//! The design is causeway-bank's `hook.rs` (RavenLorr, MIT), cut down to this one place: a fresh
-//! 64 KB block within 2 GB of the job holds a relay (`jmp [rip]; dq entry`) and, 16 bytes in, the
-//! trampoline (the job's first 7 bytes, `push rsi; push rdi; push rbx; sub rsp, 30h`, then
-//! `jmp [rip]; dq job+7`). The job then starts with `jmp rel32` to the relay and two `int3`, the
-//! shape Z-ROX's own patcher writes, so causeway-bank (patched to live beside the speedometer)
-//! recognises it and goes in front.
+//! The job is `push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, [..]; mov cl, 1; or esi, 8` and
+//! then, 18 bytes in, its first call (the game's function that finds the pad). DriveHUD aims that
+//! call at its own entry, by way of a relay (`jmp [rip]; dq entry`) in a fresh 64 KB block within
+//! 2 GB of the job; the entry does its work, puts the argument registers back and jumps on to where
+//! the call went before.
 //!
-//! Another mod may ride the job already: a `jmp rel32` over its first 5 bytes, then `int3 int3`
-//! (Z-ROX, an older DriveHUD) or the job's own two bytes (causeway-bank). DriveHUD then goes in
-//! front of it: its trampoline is `jmp [rip]; dq <where that jump went>`.
+//! Up to v2.2.1 the hook was a jump over the job's first 7 bytes. Other mods find this place by those
+//! bytes: ViceX looks for the step that calls the job together with how the job starts, and with
+//! DriveHUD there first it found nothing and left its game actions off (issue 21). Now the start of
+//! the job stays the game's, so that a mod that looks for it finds it, and may put its own jump
+//! there, whichever of the two comes first.
 //!
-//! Writing: the 8 bytes at the job (8-aligned) are swapped in one go, and only if they still are what
-//! DriveHUD saw. No thread is halted: two mods that halt every other thread at the same moment halt
-//! each other, and the game stands still for ever (seen with ViceHook). A thread between two of the
-//! job's first four instructions in that very moment would run into the jump's middle; the job runs
-//! some 30 times a second for a few nanoseconds there, and as a rule not at all yet.
+//! Another mod may ride the job's start already (Z-ROX, causeway-bank, an older DriveHUD): its jump
+//! comes back into the job behind the bytes it moved, and so to DriveHUD's call. Another mod may also
+//! have aimed the call elsewhere: DriveHUD goes in front of it.
+//!
+//! Writing: the call's offset lies within one 8-aligned group of 8 bytes, as does the whole call.
+//! They are swapped in one go, and only if they still are what DriveHUD saw. No thread is halted: two
+//! mods that halt every other thread at the same moment halt each other, and the game stands still
+//! for ever (seen with ViceHook). A thread there at that very moment takes the old call or the new.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,115 +35,86 @@ use super::mem;
 
 /// `jmp qword ptr [rip+0]`, the 8-byte address follows.
 pub const JMP_ABS: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
-const JMP_REL: u8 = 0xE9;
+const CALL_REL: u8 = 0xE8;
 const INT3: u8 = 0xCC;
+/// Where in the job its call is, and where the call ends.
+pub const CALL_AT: usize = 18;
+pub const CALL_END: usize = CALL_AT + 5;
+/// The instruction before the call (`or esi, 8`): it must be the game's too.
+const BEFORE: usize = 15;
+/// The group of 8 bytes of the job the call is in.
+const GROUP: usize = 16;
 /// The block: one allocation granule.
 pub const BLOCK: usize = 0x1_0000;
-/// Where in the block the trampoline starts (the relay is at its start).
-pub const TRAMP_AT: usize = 16;
+/// The relay's length.
+pub const RELAY: usize = 14;
 /// Blocks stay this close to the job (below 2 GB, with room for the block itself).
 const REACH: usize = 0x7FF0_0000;
 /// Blocks are never put below 4 GB: vodka keeps room there for the title's 32-bit heap.
 pub const FLOOR: usize = 0x1_0000_0000;
 
-/// What follows another rider's `jmp rel32` at the job.
+/// The job as DriveHUD finds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filler {
-    /// `int3`s: Z-ROX's patcher, an older DriveHUD, the DriveHUD build that wrote this one.
-    Int3,
-    /// The job's own bytes left in place: causeway-bank's hook.
-    Prologue,
-}
-
-/// How the job starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// As the game has it.
-    Free,
-    /// Another mod rides it: its `jmp rel32` goes to `to`.
-    Ridden { to: usize, filler: Filler },
+pub struct State {
+    /// Where its call goes.
+    pub calls: usize,
+    /// That is not where the game's own goes: another mod aimed it there.
+    pub aimed: bool,
+    /// Another mod's jump is on the job's start.
+    pub ridden: bool,
 }
 
 impl State {
+    /// Whether another mod is there already.
+    pub fn shared(&self) -> bool {
+        self.aimed || self.ridden
+    }
+
     pub fn describe(&self) -> String {
-        match *self {
-            State::Free => "free".into(),
-            State::Ridden { to, filler: Filler::Int3 } => format!("ridden by another mod (jmp to {to:#x}, then int3: Z-ROX's shape)"),
-            State::Ridden { to, filler: Filler::Prologue } => format!("ridden by another mod (jmp to {to:#x}, then the job's own bytes: causeway-bank's shape)"),
+        match (self.ridden, self.aimed) {
+            (false, false) => "free".into(),
+            (true, false) => "ridden by another mod at its start: DriveHUD's call comes after it".into(),
+            (false, true) => format!("used by another mod: its call goes to {:#x}, DriveHUD goes in front", self.calls),
+            (true, true) => format!("ridden by another mod at its start, and its call goes to {:#x}: DriveHUD goes in front of that", self.calls),
         }
     }
 }
 
-/// How the job at `at` starts, from its first bytes `now`; `orig` are the bytes the game has there
-/// and `len` how many of them a hook moves. `None`: neither the game's code nor a rider DriveHUD
-/// knows.
-pub fn classify(at: usize, now: &[u8], orig: &[u8], len: usize) -> Option<State> {
-    if now.len() != orig.len() || orig.len() < len || len < 5 {
+/// The job at `at`, from its first bytes `now`; `orig` are the bytes the game has there. `None`:
+/// not the game's code, nor that with other mods' jumps on it.
+pub fn classify(at: usize, now: &[u8], orig: &[u8]) -> Option<State> {
+    if now.len() != orig.len() || orig.len() != CALL_END || orig[CALL_AT] != CALL_REL {
         return None;
     }
-    if now == orig {
-        return Some(State::Free);
-    }
-    if now[0] != JMP_REL || now[len..] != orig[len..] {
+    if now[BEFORE..=CALL_AT] != orig[BEFORE..=CALL_AT] {
         return None;
     }
-    let filler = if now[5..len].iter().all(|&b| b == INT3) {
-        Filler::Int3
-    } else if now[5..len] == orig[5..len] {
-        Filler::Prologue
-    } else {
+    // A jump on the start: `jmp rel32`, `jmp [rip+..]`, or `mov rax, address; jmp rax`.
+    let jump = now[0] == 0xE9 || now[..2] == [0xFF, 0x25] || now[..2] == [0x48, 0xB8] && now[10..12] == [0xFF, 0xE0];
+    let ridden = now[..BEFORE] != orig[..BEFORE];
+    if ridden && !jump {
         return None;
-    };
-    let rel = i32::from_le_bytes(now[1..5].try_into().unwrap());
-    let to = (at + 5).wrapping_add_signed(rel as isize);
-    Some(State::Ridden { to, filler })
+    }
+    let to = |b: &[u8]| (at + CALL_END).wrapping_add_signed(i32::from_le_bytes(b[CALL_AT + 1..CALL_END].try_into().unwrap()) as isize);
+    Some(State { calls: to(now), aimed: to(now) != to(orig), ridden })
 }
 
-/// The block's code for a hook at `site` that goes to `entry`: the relay, and at [`TRAMP_AT`] the
-/// trampoline (the moved `len` bytes of `orig` and a jump back, or a jump to the other rider).
-pub fn pack(site: usize, entry: usize, state: State, orig: &[u8], len: usize) -> Vec<u8> {
-    let mut b = vec![INT3; TRAMP_AT + len + 14];
+/// The block's code: the relay to `entry`.
+pub fn pack(entry: usize) -> [u8; RELAY] {
+    let mut b = [INT3; RELAY];
     b[..6].copy_from_slice(&JMP_ABS);
-    b[6..14].copy_from_slice(&(entry as u64).to_le_bytes());
-    let t = &mut b[TRAMP_AT..];
-    let (moved, then) = match state {
-        State::Free => (len, site + len),
-        State::Ridden { to, .. } => (0, to),
-    };
-    t[..moved].copy_from_slice(&orig[..moved]);
-    t[moved..moved + 6].copy_from_slice(&JMP_ABS);
-    t[moved + 6..moved + 14].copy_from_slice(&(then as u64).to_le_bytes());
+    b[6..].copy_from_slice(&(entry as u64).to_le_bytes());
     b
 }
 
-/// What a block's code says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unpacked {
-    /// Where the relay goes.
-    pub entry: usize,
-    /// The bytes the trampoline runs before its jump.
-    pub moved: Vec<u8>,
-    /// Where the trampoline then goes.
-    pub then: usize,
+/// Where a relay goes (`None` when it isn't one).
+pub fn unpack(b: &[u8]) -> Option<usize> {
+    (b.get(..6)? == JMP_ABS).then(|| u64::from_le_bytes(b[6..RELAY].try_into().unwrap()) as usize)
 }
 
-/// Reads a block's code back (`None` when it isn't a relay and a trampoline).
-pub fn unpack(b: &[u8]) -> Option<Unpacked> {
-    let abs = |at: usize| -> Option<usize> {
-        (b.get(at..at + 6)? == JMP_ABS).then(|| u64::from_le_bytes(b[at + 6..at + 14].try_into().unwrap()) as usize)
-    };
-    let entry = abs(0)?;
-    let k = (0..=16).find(|&k| b.get(TRAMP_AT + k..TRAMP_AT + k + 6) == Some(&JMP_ABS[..]))?;
-    Some(Unpacked { entry, moved: b[TRAMP_AT..TRAMP_AT + k].to_vec(), then: abs(TRAMP_AT + k)? })
-}
-
-/// The `len` bytes the job gets: `jmp rel32` to `relay`, then `int3`s; `None` out of reach.
-pub fn site_code(site: usize, relay: usize, len: usize) -> Option<Vec<u8>> {
-    let rel = i32::try_from(relay as i64 - (site as i64 + 5)).ok()?;
-    let mut c = vec![INT3; len];
-    c[0] = JMP_REL;
-    c[1..5].copy_from_slice(&rel.to_le_bytes());
-    Some(c)
+/// The offset the job's call gets to go to `relay`; `None` out of reach.
+pub fn offset(site: usize, relay: usize) -> Option<[u8; 4]> {
+    i32::try_from(relay as i64 - (site + CALL_END) as i64).ok().map(i32::to_le_bytes)
 }
 
 /// The block in memory.
@@ -152,15 +127,12 @@ impl Block {
     pub fn relay(&self) -> usize {
         self.at
     }
-    pub fn tramp(&self) -> usize {
-        self.at + TRAMP_AT
-    }
 
-    /// Makes the block for a hook at `site` (code `pack` gives), executable, read back to check.
-    pub fn make(site: usize, entry: usize, state: State, orig: &[u8], len: usize, floor: usize) -> Result<Block, String> {
+    /// Makes the block for a hook at `site` that goes to `entry`, executable, read back to check.
+    pub fn make(site: usize, entry: usize, floor: usize) -> Result<Block, String> {
         let at = alloc_near(site, floor).ok_or("no free memory within 2 GB of the pad-input job")?;
         let block = Block { at };
-        let code = pack(site, entry, state, orig, len);
+        let code = pack(entry);
         // SAFETY: our fresh read-write block, larger than the code.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
         let mut old: PAGE_PROTECTION_FLAGS = 0;
@@ -171,12 +143,7 @@ impl Block {
         }
         // SAFETY: plain call on our own block.
         unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len()) };
-        let back = mem::bytes(at, code.len()).and_then(unpack);
-        let (moved, then) = match state {
-            State::Free => (orig[..len].to_vec(), site + len),
-            State::Ridden { to, .. } => (Vec::new(), to),
-        };
-        if back != Some(Unpacked { entry, moved, then }) || site_code(site, at, len).is_none() {
+        if mem::bytes(at, RELAY).and_then(unpack) != Some(entry) || offset(site, at).is_none() {
             block.free();
             return Err("the relay block did not read back as written".into());
         }
@@ -226,36 +193,35 @@ pub fn alloc_near(target: usize, floor: usize) -> Option<usize> {
     None
 }
 
-/// Puts the hook in: the job at `site`, last seen as `seen`, gets the `jmp` to the block's relay.
+/// Puts the hook in: the call of the job at `site`, last seen as `seen`, goes to the block's relay.
 /// Refused when the job changed since.
-pub fn install(site: usize, block: &Block, seen: &[u8], len: usize) -> Result<(), String> {
-    let code = site_code(site, block.relay(), len).ok_or("the relay is out of reach of the job")?;
-    if seen.len() < 8 || len > 8 || !site.is_multiple_of(8) {
-        return Err("internal: the job's bytes do not fit one write".into());
+pub fn install(site: usize, block: &Block, seen: &[u8]) -> Result<(), String> {
+    let new = offset(site, block.relay()).ok_or("the relay is out of reach of the job")?;
+    if seen.len() != CALL_END || !site.is_multiple_of(8) {
+        return Err("internal: the job's call does not fit one write".into());
     }
     let changed = || Err("the pad-input job changed while DriveHUD went in (another mod at the same moment?)".into());
-    // SAFETY: readable (checked when classified); the image stays mapped.
-    if unsafe { std::slice::from_raw_parts(site as *const u8, seen.len()) } != seen {
+    let group = site + GROUP;
+    // SAFETY: readable (checked when classified, and the job goes on behind its call), 8-aligned; the
+    // image stays mapped.
+    let was = unsafe { &*(group as *const AtomicU64) }.load(Ordering::SeqCst);
+    let mut eight = was.to_le_bytes();
+    if eight[..CALL_END - GROUP] != seen[GROUP..] {
         return changed();
     }
-    // The 8 bytes at the job as they were, and as they will be: the jump and int3s, then the job's
-    // own byte(s).
-    let was: [u8; 8] = seen[..8].try_into().unwrap();
-    let mut eight = was;
-    eight[..len].copy_from_slice(&code);
+    eight[CALL_AT + 1 - GROUP..CALL_END - GROUP].copy_from_slice(&new);
     let mut old: PAGE_PROTECTION_FLAGS = 0;
-    // SAFETY: the job's first 8 bytes.
-    if unsafe { VirtualProtect(site as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    // SAFETY: those 8 bytes of the job.
+    if unsafe { VirtualProtect(group as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
         return Err("the pad-input job cannot be made writable".into());
     }
     // SAFETY: writable now, 8-aligned, and only ever changed in whole.
-    let job = unsafe { &*(site as *const AtomicU64) };
-    let stored = job.compare_exchange(u64::from_le_bytes(was), u64::from_le_bytes(eight), Ordering::SeqCst, Ordering::SeqCst);
+    let stored = unsafe { &*(group as *const AtomicU64) }.compare_exchange(was, u64::from_le_bytes(eight), Ordering::SeqCst, Ordering::SeqCst);
     let mut mine: PAGE_PROTECTION_FLAGS = 0;
     // SAFETY: as above; back to what it was.
     unsafe {
-        VirtualProtect(site as *const _, 8, old, &mut mine);
-        FlushInstructionCache(GetCurrentProcess(), site as *const _, 8);
+        VirtualProtect(group as *const _, 8, old, &mut mine);
+        FlushInstructionCache(GetCurrentProcess(), group as *const _, 8);
     }
     if stored.is_err() { changed() } else { Ok(()) }
 }
@@ -267,194 +233,204 @@ mod tests {
     const MEM_TOP_DOWN: u32 = 0x0010_0000;
 
     const GAME: &[u8] = zrox_layout::game::CHEAT_PROCESS_PAD_INPUT.bytes;
-    const LEN: usize = 7;
 
     #[test]
-    fn the_game_hook_is_a_seven_byte_prologue() {
-        assert_eq!(zrox_layout::game::INPUT_DISPATCH.kind, zrox_layout::HookKind::Prologue { len: LEN as u8 });
-        assert_eq!(GAME.len(), 23);
-        assert_eq!(zrox_layout::game::CHEAT_PROCESS_PAD_INPUT.rva % 16, 0, "8-byte store possible");
+    fn the_games_call_fits_one_write() {
+        assert_eq!(GAME.len(), CALL_END);
+        assert_eq!(GAME[CALL_AT], CALL_REL);
+        assert_eq!(GAME[BEFORE..CALL_AT], [0x83, 0xCE, 0x08], "or esi, 8");
+        assert_eq!(zrox_layout::game::CHEAT_PROCESS_PAD_INPUT.rva % 16, 0);
+        assert_eq!(CALL_AT / 8, (CALL_END - 1) / 8, "the whole call in one group of 8");
+        assert_eq!(GROUP, CALL_AT / 8 * 8);
+    }
+
+    /// `GAME` with `b` at `at`.
+    fn with(at: usize, b: &[u8]) -> Vec<u8> {
+        let mut v = GAME.to_vec();
+        v[at..at + b.len()].copy_from_slice(b);
+        v
     }
 
     #[test]
-    fn classify_the_three_shapes() {
-        let at = 0x7ff6_0000_0000usize;
-        assert_eq!(classify(at, GAME, GAME, LEN), Some(State::Free));
-        let mut zrox = GAME.to_vec();
-        zrox[..LEN].copy_from_slice(&[0xE9, 0x10, 0, 0, 0, 0xCC, 0xCC]);
-        assert_eq!(classify(at, &zrox, GAME, LEN), Some(State::Ridden { to: at + 0x15, filler: Filler::Int3 }));
-        let mut causeway = GAME.to_vec();
-        causeway[..5].copy_from_slice(&[0xE9, 0xF0, 0xFF, 0xFF, 0xFF]);
-        assert_eq!(classify(at, &causeway, GAME, LEN), Some(State::Ridden { to: at + 5 - 0x10, filler: Filler::Prologue }));
+    fn classify_the_shapes() {
+        let at = 0x7ff6_01ba_e8b0usize;
+        let own = at + CALL_END + 0x0340_EA49;
+        let see = |now: &[u8]| classify(at, now, GAME);
+        assert_eq!(see(GAME), Some(State { calls: own, aimed: false, ridden: false }));
+        let ridden = Some(State { calls: own, aimed: false, ridden: true });
+        assert_eq!(see(&with(0, &[0xE9, 0x10, 0, 0, 0, 0xCC, 0xCC])), ridden, "Z-ROX, DriveHUD up to 2.2.1");
+        assert_eq!(see(&with(0, &[0xE9, 0xF0, 0xFF, 0xFF, 0xFF])), ridden, "causeway-bank");
+        assert_eq!(see(&with(0, &[0xE9, 0x10, 0, 0, 0, 0x90, 0x90])), ridden, "any other jump");
+        assert_eq!(see(&with(0, &[0xFF, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])), ridden, "an absolute jump over 14 bytes");
+        assert_eq!(see(&with(0, &[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0])), ridden, "by way of rax");
+        assert_eq!(see(&with(CALL_AT + 1, &[0x10, 0, 0, 0])), Some(State { calls: at + CALL_END + 0x10, aimed: true, ridden: false }));
         // Anything else is refused.
-        let mut other = zrox.clone();
-        other[5] = 0x90;
-        assert_eq!(classify(at, &other, GAME, LEN), None, "a filler DriveHUD doesn't know");
-        let mut tail = zrox.clone();
-        tail[9] ^= 1;
-        assert_eq!(classify(at, &tail, GAME, LEN), None, "the job's code after the hook differs");
-        let mut minhook = GAME.to_vec();
-        minhook[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
-        assert_eq!(classify(at, &minhook, GAME, LEN), None, "an absolute jump");
-        let mut changed = GAME.to_vec();
-        changed[2] = 0x55;
-        assert_eq!(classify(at, &changed, GAME, LEN), None, "another build");
-        assert_eq!(classify(at, &GAME[..20], GAME, LEN), None);
+        assert_eq!(see(&with(2, &[0x55])), None, "another build");
+        assert_eq!(see(&with(9, &[0x00])), None, "another build");
+        assert_eq!(see(&with(0, &[0x48, 0xB8])), None, "no jump");
+        assert_eq!(see(&with(CALL_AT, &[0xE9])), None, "no call");
+        assert_eq!(see(&with(16, &[0xCF])), None, "the instruction before it differs");
+        assert_eq!(see(&GAME[..20]), None);
     }
 
     #[test]
     fn pack_and_unpack() {
         let (site, entry) = (0x7ff6_01ba_e8b0usize, 0x7ff9_1234_5670usize);
-        let free = pack(site, entry, State::Free, GAME, LEN);
-        assert_eq!(&free[..6], &JMP_ABS);
-        let u = unpack(&free).unwrap();
-        assert_eq!(u, Unpacked { entry, moved: GAME[..LEN].to_vec(), then: site + LEN });
-        let to = 0x7ff5_ffff_0000usize;
-        let ridden = pack(site, entry, State::Ridden { to, filler: Filler::Prologue }, GAME, LEN);
-        assert_eq!(unpack(&ridden).unwrap(), Unpacked { entry, moved: vec![], then: to });
+        assert_eq!(unpack(&pack(entry)), Some(entry));
         assert_eq!(unpack(&[0u8; 40]), None);
-        // The job's bytes: jmp rel32 to the relay and int3s, the shape causeway-bank looks for.
-        let relay = site - 0x2_0000;
-        let c = site_code(site, relay, LEN).unwrap();
-        assert_eq!(&c[5..], &[0xCC, 0xCC]);
-        let mut now = GAME.to_vec();
-        now[..LEN].copy_from_slice(&c);
-        assert_eq!(classify(site, &now, GAME, LEN), Some(State::Ridden { to: relay, filler: Filler::Int3 }));
-        assert_eq!(site_code(site, site + 0x8000_0005, LEN), None, "out of reach above");
-        assert_eq!(site_code(site, site - 0x8000_0000, LEN), None, "out of reach below");
-        assert!(site_code(site, site + 0x7FFF_FFFF, LEN).is_some(), "just in reach");
+        assert_eq!(offset(site, site + CALL_END + 5), Some([5, 0, 0, 0]));
+        assert_eq!(offset(site, site + 0x8000_0000 + CALL_END), None, "out of reach above");
+        assert_eq!(offset(site, site - 0x8000_0000), None, "out of reach below");
+        assert!(offset(site, site + 0x7FFF_FFFF + CALL_END).is_some(), "just in reach");
     }
 
     // ---- live: a stand-in for the job in memory, hooked in both orders ----
 
-    /// `push rsi; push rdi; push rbx; sub rsp, 30h; mov eax, 21; add rsp, 30h; pop rbx; pop rdi;
-    /// pop rsi; ret`, padded with int3 to the 23 bytes classified.
-    const JOB: [u8; 23] = [
-        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0xb8, 0x15, 0, 0, 0, 0x48, 0x83, 0xc4, 0x30, 0x5b, 0x5f, 0x5e, 0xc3, 0xcc, 0xcc, 0xcc,
+    /// The job's shape: `push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, 0; nop; mov cl, 1;
+    /// or esi, 8; call pad`, then `add eax, esi; add rsp, 30h; pop rbx; pop rdi; pop rsi; ret`.
+    /// At [`PAD`]: `movzx eax, cl; add eax, 20; ret`. It gives 1 + 20 + 8 = 29 while the call's
+    /// argument and esi come through whole.
+    const JOB: [u8; 34] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0xbe, 0, 0, 0, 0, 0x90, 0xb1, 0x01, 0x83, 0xce, 0x08, 0xe8, (PAD - CALL_END) as u8, 0, 0, 0, 0x01, 0xf0, 0x48, 0x83, 0xc4,
+        0x30, 0x5b, 0x5f, 0x5e, 0xc3, 0xcc,
     ];
+    const PAD: usize = 0x40;
+    const FINDS_PAD: [u8; 7] = [0x0f, 0xb6, 0xc1, 0x83, 0xc0, 20, 0xc3];
+    const ORIG: &[u8] = JOB.split_at(CALL_END).0;
 
-    /// `code` in a fresh RWX block high up (as the game's image is), at a 16-byte boundary.
-    fn put(code: &[u8]) -> usize {
+    /// The stand-in in a fresh RWX block high up (as the game's image is), at a 16-byte boundary.
+    fn put() -> usize {
         // SAFETY: plain allocation, then our own block.
         unsafe {
             let p = VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE) as usize;
             assert!(p != 0);
             std::ptr::write_bytes(p as *mut u8, 0xcc, BLOCK);
-            std::ptr::copy_nonoverlapping(code.as_ptr(), p as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(JOB.as_ptr(), p as *mut u8, JOB.len());
+            std::ptr::copy_nonoverlapping(FINDS_PAD.as_ptr(), (p + PAD) as *mut u8, FINDS_PAD.len());
             p
         }
     }
 
     fn now(at: usize) -> Vec<u8> {
-        mem::bytes(at, JOB.len()).unwrap().to_vec()
-    }
-
-    static T_DOUBLE: AtomicUsize = AtomicUsize::new(0);
-    static T_PLUS: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn doubles() -> i32 {
-        let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(T_DOUBLE.load(SeqCst)) };
-        f() * 2
-    }
-    extern "C" fn plus_one() -> i32 {
-        let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(T_PLUS.load(SeqCst)) };
-        f() + 1
-    }
-
-    static U_DOUBLE: AtomicUsize = AtomicUsize::new(0);
-    static U_PLUS: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn doubles_u() -> i32 {
-        let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(U_DOUBLE.load(SeqCst)) };
-        f() * 2
-    }
-    extern "C" fn plus_one_u() -> i32 {
-        let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(U_PLUS.load(SeqCst)) };
-        f() + 1
+        mem::bytes(at, CALL_END).unwrap().to_vec()
     }
 
     fn call(at: usize) -> i32 {
+        // SAFETY: the stand-in.
         let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(at) };
         f()
     }
 
-    /// DriveHUD first (int3 filler), then a causeway-shaped rider in front of it.
-    #[test]
-    fn drivehud_first_then_causeway() {
-        let at = put(&JOB);
-        assert_eq!(call(at), 21);
-        // The trampoline must be known before the hook can be called: store it right away.
-        let seen = now(at);
-        let state = classify(at, &seen, &JOB, LEN).unwrap();
-        assert_eq!(state, State::Free);
-        let block = Block::make(at, doubles as *const () as usize, state, &JOB, LEN, 0).unwrap();
-        T_DOUBLE.store(block.tramp(), SeqCst);
-        install(at, &block, &seen, LEN).unwrap();
-        assert_eq!(now(at)[5..7], [0xCC, 0xCC]);
-        assert_eq!(now(at)[7..], JOB[7..]);
-        assert_eq!(call(at), 42);
-        // Then causeway-bank goes in front (it accepts the int3 shape) and leaves the job's bytes.
-        let seen = now(at);
-        assert!(matches!(classify(at, &seen, &JOB, LEN), Some(State::Ridden { filler: Filler::Int3, .. })));
-        let state = classify(at, &seen, &JOB, LEN).unwrap();
-        let block2 = Block::make(at, plus_one as *const () as usize, state, &JOB, LEN, 0).unwrap();
-        T_PLUS.store(block2.tramp(), SeqCst);
-        install(at, &block2, &seen, LEN).unwrap();
-        let mut old = 0;
-        unsafe {
-            VirtualProtect(at as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old);
-            std::ptr::copy_nonoverlapping(JOB[5..LEN].as_ptr(), (at + 5) as *mut u8, LEN - 5);
-            VirtualProtect(at as *const _, 8, old, &mut old);
-        }
-        assert_eq!(call(at), 43, "the new rider first, then DriveHUD, then the job");
-        // A DriveHUD started again (or a second copy) sees causeway's shape and would go in front.
-        assert!(matches!(classify(at, &now(at), &JOB, LEN), Some(State::Ridden { filler: Filler::Prologue, .. })));
+    /// A hook entry at the call: hands the argument on to where `$to` says and changes the answer.
+    macro_rules! entry {
+        ($name:ident, $to:ident, |$v:ident| $e:expr) => {
+            static $to: AtomicUsize = AtomicUsize::new(0);
+            extern "C" fn $name(which: u8) -> i32 {
+                // SAFETY: the function the call went to before.
+                let f: extern "C" fn(u8) -> i32 = unsafe { std::mem::transmute($to.load(SeqCst)) };
+                let $v = f(which);
+                $e
+            }
+        };
     }
 
-    /// A causeway-shaped rider first, DriveHUD in front of it.
-    #[test]
-    fn causeway_first_then_drivehud() {
-        let at = put(&JOB);
-        // The first rider; its own trampoline published before it is called.
+    /// Hooks the stand-in as `steps` does the game.
+    fn hook(at: usize, entry: usize, to: &AtomicUsize) -> State {
         let seen = now(at);
-        let state = classify(at, &seen, &JOB, LEN).unwrap();
-        let block = Block::make(at, plus_one_u as *const () as usize, state, &JOB, LEN, 0).unwrap();
-        U_PLUS.store(block.tramp(), SeqCst);
-        install(at, &block, &seen, LEN).unwrap();
-        // causeway-bank's shape: its jump, then the job's own two bytes.
+        let state = classify(at, &seen, ORIG).unwrap();
+        let block = Block::make(at, entry, 0).unwrap();
+        // Known before the hook can be called.
+        to.store(state.calls, SeqCst);
+        install(at, &block, &seen).unwrap();
+        state
+    }
+
+    /// Another mod's jump on the job's start: a block with `mov byte ptr [rip+..], 1`-like work would
+    /// do; this one counts in its own block (`inc dword ptr [rip+21]`), runs the 7 bytes it moved and
+    /// goes back.
+    fn ride(at: usize, filler: [u8; 2]) -> usize {
+        let b = alloc_near(at, 0).unwrap();
+        let mut code = vec![0xff, 0x05, 21, 0, 0, 0];
+        code.extend_from_slice(&JOB[..7]);
+        code.extend_from_slice(&JMP_ABS);
+        code.extend_from_slice(&((at + 7) as u64).to_le_bytes());
+        assert_eq!(code.len(), 27);
         let mut old = 0;
+        // SAFETY: our own blocks.
         unsafe {
-            VirtualProtect(at as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old);
-            std::ptr::copy_nonoverlapping(JOB[5..LEN].as_ptr(), (at + 5) as *mut u8, LEN - 5);
-            VirtualProtect(at as *const _, 8, old, &mut old);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), b as *mut u8, code.len());
+            VirtualProtect(b as *const _, BLOCK, PAGE_EXECUTE_READWRITE, &mut old);
+            let rel = i32::try_from(b as i64 - (at as i64 + 5)).unwrap().to_le_bytes();
+            let jump = [0xE9, rel[0], rel[1], rel[2], rel[3], filler[0], filler[1]];
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, 7);
         }
-        assert_eq!(call(at), 22);
-        let seen = now(at);
-        let state = classify(at, &seen, &JOB, LEN).unwrap();
-        assert!(matches!(state, State::Ridden { filler: Filler::Prologue, .. }));
-        let block2 = Block::make(at, doubles_u as *const () as usize, state, &JOB, LEN, 0).unwrap();
-        U_DOUBLE.store(block2.tramp(), SeqCst);
-        install(at, &block2, &seen, LEN).unwrap();
-        assert_eq!(now(at)[5..7], [0xCC, 0xCC], "DriveHUD's shape again");
-        assert_eq!(call(at), 44, "DriveHUD first, then the other rider, then the job");
+        b + 27
+    }
+
+    fn counted(at: usize) -> u32 {
+        // SAFETY: the rider's counter, in its own block.
+        unsafe { (at as *const u32).read_unaligned() }
+    }
+
+    entry!(doubles, TO_A, |v| v * 2);
+    #[test]
+    fn the_jobs_start_stays_the_games() {
+        let at = put();
+        assert_eq!(call(at), 29);
+        let state = hook(at, doubles as *const () as usize, &TO_A);
+        assert_eq!(state, State { calls: at + PAD, aimed: false, ridden: false });
+        assert_eq!(call(at), 21 * 2 + 8, "DriveHUD in between, the argument and esi whole");
+        // Whoever looks for the job by its bytes up to the call finds them (ViceX: the first 9).
+        assert_eq!(now(at)[..=CALL_AT], JOB[..=CALL_AT]);
+        assert_eq!(mem::bytes(at, JOB.len()).unwrap()[CALL_END..], JOB[CALL_END..], "and what follows the call");
+        // And may ride its start then.
+        let n = ride(at, [0xCC, 0xCC]);
+        assert_eq!(call(at), 21 * 2 + 8);
+        assert_eq!(counted(n), 1, "both ran");
+    }
+
+    entry!(plus_one, TO_B, |v| v + 1);
+    #[test]
+    fn another_mod_on_the_start_first() {
+        for filler in [[0xCC, 0xCC], [JOB[5], JOB[6]], [0x90, 0x90]] {
+            let at = put();
+            let n = ride(at, filler);
+            let state = hook(at, plus_one as *const () as usize, &TO_B);
+            assert_eq!(state, State { calls: at + PAD, aimed: false, ridden: true });
+            assert_eq!(call(at), 21 + 1 + 8);
+            assert_eq!(counted(n), 1, "both ran");
+        }
+    }
+
+    entry!(times_three, TO_C, |v| v * 3);
+    entry!(minus_one, TO_D, |v| v - 1);
+    #[test]
+    fn another_mod_on_the_call_first() {
+        let at = put();
+        hook(at, times_three as *const () as usize, &TO_C);
+        let state = hook(at, minus_one as *const () as usize, &TO_D);
+        assert!(state.aimed && !state.ridden && state.calls != at + PAD);
+        assert_eq!(call(at), 21 * 3 - 1 + 8, "DriveHUD, then the other mod, then the game");
     }
 
     #[test]
     fn a_changed_job_is_not_written() {
-        let at = put(&JOB);
+        let at = put();
         let seen = now(at);
-        let block = Block::make(at, doubles as *const () as usize, State::Free, &JOB, LEN, 0).unwrap();
+        let block = Block::make(at, doubles as *const () as usize, 0).unwrap();
         let mut stale = seen.clone();
-        stale[10] ^= 0xFF;
-        assert!(install(at, &block, &stale, LEN).unwrap_err().contains("changed"));
+        stale[CALL_AT + 2] ^= 0xFF;
+        assert!(install(at, &block, &stale).unwrap_err().contains("changed"));
         assert_eq!(now(at), seen, "untouched");
         block.free();
     }
 
     #[test]
     fn blocks_stay_near_and_above_the_floor() {
-        let at = put(&JOB);
+        let at = put();
         let b = alloc_near(at, FLOOR).expect("a block");
         assert!(b >= FLOOR);
-        assert!(i32::try_from(b as i64 - (at as i64 + 5)).is_ok());
+        assert!(offset(at, b).is_some());
         Block { at: b }.free();
         // A target under the floor gets nothing below the floor.
         assert!(alloc_near(0x2000_0000, FLOOR).is_none_or(|p| p >= FLOOR));

@@ -10,7 +10,7 @@
 //! Then its link block (`ZROX_LINK`) gets what Z-ROX's patcher would have written, as Z-ROX's hot
 //! reload does (`zrox_rt::hot`): the game's base and stamp, the game's import slots, its settings,
 //! slot (0, 1) (one mod: its log stays `evail.log`, its store `mods\evail-speedometer`), and as
-//! `hook_resume` the hook's trampoline.
+//! `hook_resume` where the call went that the hook took over.
 
 use std::path::{Path, PathBuf};
 
@@ -146,8 +146,8 @@ fn unlinked(link: usize) -> Result<(), String> {
 }
 
 /// What the link block gets for the game at `base` (stamp `timestamp`) and a hook whose
-/// trampoline is `tramp`.
-pub fn values(base: usize, timestamp: u32, tramp: usize, config: &str) -> LinkValues<'_> {
+/// call went to `resume`.
+pub fn values(base: usize, timestamp: u32, resume: usize, config: &str) -> LinkValues<'_> {
     let mut imports = [0u64; IMPORT_COUNT];
     for (slot, &rva) in imports.iter_mut().zip(&IAT_RVA) {
         *slot = (base + rva as usize) as u64;
@@ -157,7 +157,7 @@ pub fn values(base: usize, timestamp: u32, tramp: usize, config: &str) -> LinkVa
         game_timestamp: timestamp,
         slot: (0, 1),
         imports,
-        hook_resume: tramp as u64,
+        hook_resume: resume as u64,
         config: config.as_bytes(),
     }
 }
@@ -207,16 +207,16 @@ mod tests {
         assert_eq!(again.base, m.base, "the same module");
 
         let mut copy = super::super::mem::bytes(m.link, lo::SIZE).unwrap().to_vec();
-        let (base, tramp) = (0x7ff6_0000_0000usize, 0x7ff5_fff0_0010usize);
+        let (base, resume) = (0x7ff6_0000_0000usize, 0x7ff5_fff0_0010usize);
         let cfg = config_text().unwrap();
-        let v = values(base, zrox_layout::game::TIMESTAMP, tramp, &cfg);
+        let v = values(base, zrox_layout::game::TIMESTAMP, resume, &cfg);
         // SAFETY: our own buffer of lo::SIZE bytes.
         unsafe { fill_link(copy.as_mut_ptr(), &v) }.unwrap();
         let u64_at = |o: usize| u64::from_le_bytes(copy[o..o + 8].try_into().unwrap());
         let u32_at = |o: usize| u32::from_le_bytes(copy[o..o + 4].try_into().unwrap());
         assert_eq!(u32_at(lo::LINKED), 1);
         assert_eq!(u64_at(lo::GAME_BASE), base as u64);
-        assert_eq!(u64_at(lo::HOOK_RESUME), tramp as u64);
+        assert_eq!(u64_at(lo::HOOK_RESUME), resume as u64);
         assert_eq!(u32_at(lo::GAME_TIMESTAMP), zrox_layout::game::TIMESTAMP);
         assert_eq!(u32_at(lo::MODS), 1 << 16, "mod 0 of 1");
         assert_eq!(zrox_layout::Link::slot(u32_at(lo::MODS)), (0, 1));

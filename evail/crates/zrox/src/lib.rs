@@ -201,6 +201,12 @@ pub mod speedo {
         crate::runtime::publish_corner(top);
     }
 
+    /// Where the game's minimap ends on the right, for [`BESIDE_MAP`] (2026-12-28), and how wide the HUD it is
+    /// laid out in is: both in parts of that HUD's height.
+    pub fn minimap(right: f32, wide: f32) {
+        crate::runtime::publish_minimap(right, wide);
+    }
+
     /// What the strip above the gauge says of the GPS route (2026-12-18).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Directions {

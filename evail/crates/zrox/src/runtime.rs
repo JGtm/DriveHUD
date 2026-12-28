@@ -1286,6 +1286,14 @@ mod pad_share {
     // (ten-thousandths of the height, 0 nothing).
     const CORNER_ASK: usize = 1776;
     const CORNER_TOP: usize = 1780;
+    // 2026-12-28 (crate::speedo::minimap): where the minimap ends (high half) and how wide the HUD is, in
+    // ten-thousandths of the HUD's height; 0 not known.
+    const MINIMAP: usize = 1784;
+
+    /// Publishes the minimap's edge ([`super::minimap_word`]).
+    pub fn write_minimap(page: usize, edge: u32) {
+        word(page, MINIMAP).store(edge, Ordering::Relaxed);
+    }
 
     /// The left edge the host asks from.
     pub fn corner_asked(page: usize) -> u32 {
@@ -1418,6 +1426,19 @@ pub fn corner_asked() -> Option<f32> {
 pub fn publish_corner(top: Option<f32>) {
     if let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) {
         pad_share::write_corner(p, top.map_or(0, |t| (t.clamp(0.0, 1.0) * 10_000.0) as u32));
+    }
+}
+
+/// The minimap's edge and the HUD's width in one word: ten-thousandths of the HUD's height, a half each.
+fn minimap_word(right: f32, wide: f32) -> u32 {
+    let part = |v: f32| if v.is_finite() { (v * 10_000.0 + 0.5).clamp(0.0, 65_535.0) as u32 } else { 0 };
+    part(right) << 16 | part(wide)
+}
+
+/// Where the game's minimap ends (crate::speedo::minimap).
+pub fn publish_minimap(right: f32, wide: f32) {
+    if let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) {
+        pad_share::write_minimap(p, minimap_word(right, wide));
     }
 }
 
@@ -1669,6 +1690,13 @@ fn encode_rows(rows: &[Row]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_minimaps_edge_in_one_word() {
+        assert_eq!(minimap_word(598.0 / 1440.0, 16.0 / 9.0), 4153 << 16 | 17778);
+        assert_eq!(minimap_word(f32::NAN, 1.0), 10_000);
+        assert_eq!(minimap_word(0.3, 9.0), 3000 << 16 | 65_535);
+    }
 
     #[test]
     fn home_thread_runs_presses_at_once() {

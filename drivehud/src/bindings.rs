@@ -124,6 +124,11 @@ pub fn vk_name(vk: u8) -> String {
     named.to_owned()
 }
 
+/// The `lmb.toml` larp-more-better was started with, if it was started with one.
+pub fn larp_config() -> Option<PathBuf> {
+    larp::config()
+}
+
 /// The bindings.ini vodka uses: `LARP_MNK_BINDINGS`, else one up from a `bin` folder, else beside
 /// vodka.exe, else `%LOCALAPPDATA%\larp` (`LARP_DATA_DIR` first); the first of those that is there.
 pub fn path() -> Option<PathBuf> {

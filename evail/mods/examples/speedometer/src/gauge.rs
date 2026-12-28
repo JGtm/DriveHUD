@@ -2,7 +2,8 @@
 //! the vehicle roster, vehicle_kinds.rs, its name from the game, its top speed from
 //! GET_VEHICLE_ESTIMATED_MAX_SPEED) and what it does (speed, gear and revs, height above the
 //! ground, climb, heading, reversing), for the host to draw a gauge of that kind. On foot, in
-//! cutscenes, in the pause menu and (Hide in first person) in first person: hidden.
+//! cutscenes, in the pause menu, while the game's idle camera wanders and (Hide in first person) in first
+//! person: hidden.
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -73,6 +74,8 @@ pub struct State {
     cutscene: bool,
     /// The gauge was hidden for first person at the last reading.
     first_person: bool,
+    /// The game's idle camera made the picture at the last reading.
+    idle: bool,
     /// The game's pause menu (or a shop's) is open, on any of its pages.
     paused: bool,
     clock: Clock,
@@ -250,12 +253,18 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
         zrox::log!("speedometer: {}", if first_person { "first person, hidden" } else { "no longer hidden for first person" });
     }
     // The mod runs on in the pause menu, and the gauge would stand on the blurred picture there.
+    // Its bars would cut the gauge off, and be taken for something the game shows in its corner.
+    let idle = vehicle.is_some() && natives::idle_camera(g);
+    if idle != s.idle {
+        s.idle = idle;
+        zrox::log!("speedometer: {}", if idle { "the idle camera wanders, hidden" } else { "the idle camera is over" });
+    }
     let paused = vehicle.is_some() && s.clock.paused(s.paused, g.pause_menu_shown(), zrox::commands::game_timer(g), g.now_ms());
     if paused != s.paused {
         s.paused = paused;
         zrox::log!("speedometer: {}", if paused { "the pause menu is open, hidden" } else { "the pause menu is closed" });
     }
-    let vehicle = vehicle.filter(|_| !first_person && !paused);
+    let vehicle = vehicle.filter(|_| !first_person && !idle && !paused);
     let Some(v) = vehicle else {
         speedo::show(None);
         s.hovering_ms = 0;
