@@ -196,6 +196,20 @@ static DWORD_PTR FindNewIP(PHOOK_ENTRY pHook, DWORD_PTR ip)
 }
 
 //-------------------------------------------------------------------------
+// Under Wine a thread is listed before it runs: it has no TEB yet, and GetThreadContext waits for it to start. It never
+// does when its creator is suspended too. It is in none of the bytes that change.
+typedef LONG (NTAPI *PFN_QUERY_THREAD)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+// Looked up in MH_Initialize, never here: a suspended thread may hold the loader's lock, and the lookup needs it.
+static PFN_QUERY_THREAD g_queryThread = NULL;
+
+static BOOL NotStarted(HANDLE hThread)
+{
+    struct { LONG_PTR exitStatus; PVOID teb; ULONG_PTR rest[4]; } info = { 0 };
+    return g_queryThread != NULL && g_queryThread(hThread, 0, &info, sizeof(info), NULL) >= 0 && info.teb == NULL;
+}
+
+//-------------------------------------------------------------------------
 static void ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 {
     // If the thread suspended in the overwritten area,
@@ -208,6 +222,9 @@ static void ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
     DWORD   *pIP = &c.Eip;
 #endif
     UINT count;
+
+    if (NotStarted(hThread))
+        return;
 
     c.ContextFlags = CONTEXT_CONTROL;
     if (!GetThreadContext(hThread, &c))
@@ -579,6 +596,8 @@ MH_STATUS WINAPI MH_Initialize(VOID)
 
     if (g_hHeap == NULL)
     {
+        g_queryThread = (PFN_QUERY_THREAD)(void *)GetProcAddress(
+            GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
         g_hHeap = HeapCreate(0, 0, 0);
         if (g_hHeap != NULL)
         {
