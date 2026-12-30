@@ -13,6 +13,7 @@ pub mod host;
 pub mod input;
 pub mod log;
 mod messages;
+mod native_menu;
 pub mod port;
 pub mod port_map;
 pub mod screen;
@@ -60,6 +61,7 @@ fn worker() {
     loop {
         host::poll();
         screen::rescue::tick(Instant::now());
+        native_menu::tick(Instant::now());
         // Once the game shows: every mod is in by then. After a while also when it does not, for a
         // report of just that.
         if !surroundings && (screen::present::counts().0 > 0 || began.elapsed() >= Duration::from_secs(90)) {

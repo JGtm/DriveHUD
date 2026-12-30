@@ -69,6 +69,19 @@ unsafe extern "system" {
     fn GetTextExtentExPointW(hdc: *mut c_void, text: *const u16, count: i32, room: i32, fit: *mut i32, widths: *mut i32, size: *mut GdiSize) -> i32;
     fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
     fn GdiFlush() -> i32;
+    fn GetGlyphOutlineW(hdc: *mut c_void, c: u32, format: u32, metrics: *mut GlyphMetrics, size: u32, buffer: *mut c_void, turn: *const [i32; 4]) -> u32;
+}
+
+/// `GLYPHMETRICS`.
+#[repr(C)]
+#[derive(Default)]
+struct GlyphMetrics {
+    box_x: u32,
+    box_y: u32,
+    origin_x: i32,
+    origin_y: i32,
+    next_x: i16,
+    next_y: i16,
 }
 
 const TRANSPARENT: i32 = 1;
@@ -115,6 +128,134 @@ fn face_name() -> &'static [u16] {
         }
         wide(families[families.len() - 1])
     })
+}
+
+/// The outlines of the letters the arc on the minimap is written with, in the menu's bold face, for the mod
+/// (its `glyphs::take` says how they lie). Empty where Windows does not give them.
+pub(super) fn letters() -> Vec<i16> {
+    const LETTERS: &str = "0123456789km/hpnRNPDOF";
+    const EM: i32 = 2048;
+    let name = face_name();
+    // SAFETY: a device context and a font of our own, deleted before returning; `name` is a terminated string.
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let font = CreateFontW(-EM, 0, 0, 0, FW_BOLD, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY, 0, name.as_ptr());
+        let mut out = None;
+        if !dc.is_null() && !font.is_null() {
+            let old = SelectObject(dc, font);
+            out = LETTERS.chars().map(|c| Some((c, letter(dc, c)?))).collect::<Option<Vec<_>>>();
+            SelectObject(dc, old);
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        let Some(all) = out else { return Vec::new() };
+        let mut numbers = vec![EM as i16, all[0].1.1];
+        for (c, (next, _, steps)) in all {
+            numbers.extend([c as i16, next, steps.len() as i16]);
+            numbers.extend(steps);
+        }
+        numbers
+    }
+}
+
+/// How far the next letter is, how tall this one is, and its outline's steps.
+///
+/// # Safety
+/// `dc` must be a device context with a font picked.
+unsafe fn letter(dc: *mut c_void, c: char) -> Option<(i16, i16, Vec<i16>)> {
+    const NATIVE_UNHINTED: u32 = 2 | 0x100;
+    const AS_IT_IS: [i32; 4] = [0x1_0000, 0, 0, 0x1_0000];
+    let mut m = GlyphMetrics::default();
+    // SAFETY: asks for the size only.
+    let size = unsafe { GetGlyphOutlineW(dc, c as u32, NATIVE_UNHINTED, &mut m, 0, std::ptr::null_mut(), &AS_IT_IS) };
+    if size == 0 || size > 1 << 16 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: `size` bytes to write to.
+    if unsafe { GetGlyphOutlineW(dc, c as u32, NATIVE_UNHINTED, &mut m, size, data.as_mut_ptr().cast(), &AS_IT_IS) } != size {
+        return None;
+    }
+    Some((m.next_x, i16::try_from(m.origin_y).ok()?, steps_of(&data)?))
+}
+
+/// The steps of a `TTPOLYGONHEADER` list: 0 move, 1 line, 2 bent towards the first of its two points, 3 a fill of
+/// its own from here on.
+fn steps_of(data: &[u8]) -> Option<Vec<i16>> {
+    let u32_at = |o: usize| Some(u32::from_le_bytes(data.get(o..o + 4)?.try_into().ok()?));
+    // A `FIXED`: its whole part is the upper half.
+    let point = |o: usize| Some((((u32_at(o)? as i32 + 0x8000) >> 16) as i16, ((u32_at(o + 4)? as i32 + 0x8000) >> 16) as i16));
+    let mut outlines = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let mut out = Vec::new();
+        let end = at + u32_at(at)? as usize;
+        let begin = point(at + 8)?;
+        out.extend([0, begin.0, begin.1]);
+        let mut o = at + 16;
+        while o < end {
+            let head = u32_at(o)?;
+            let (kind, n) = (head & 0xFFFF, (head >> 16) as usize);
+            let points = (0..n).map(|i| point(o + 4 + 8 * i)).collect::<Option<Vec<_>>>()?;
+            match kind {
+                1 => out.extend(points.iter().flat_map(|p| [1, p.0, p.1])),
+                // Between two points a line bends towards there is one it goes through.
+                2 => {
+                    for i in 0..n.checked_sub(1)? {
+                        let (a, mut b) = (points[i], points[i + 1]);
+                        if i + 2 < n {
+                            b = (((i32::from(a.0) + i32::from(b.0)) / 2) as i16, ((i32::from(a.1) + i32::from(b.1)) / 2) as i16);
+                        }
+                        out.extend([2, a.0, a.1, b.0, b.1]);
+                    }
+                }
+                _ => return None,
+            }
+            o += 4 + 8 * n;
+        }
+        // Closed, as the game's drawing wants it.
+        out.extend([1, begin.0, begin.1]);
+        if end <= at {
+            return None;
+        }
+        outlines.push(out);
+        at = end;
+    }
+    (!outlines.is_empty()).then(|| apart(outlines))
+}
+
+/// The corners of an outline.
+fn corners(steps: &[i16]) -> Vec<(f32, f32)> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < steps.len() {
+        let n = if steps[at] == 2 { 5 } else { 3 };
+        out.push((f32::from(steps[at + n - 2]), f32::from(steps[at + n - 1])));
+        at += n;
+    }
+    out
+}
+
+/// Each part of a letter with the holes in it, and a step 3 between two parts: this font's lie over each other, and
+/// in one fill the game leaves out what is covered twice.
+fn apart(outlines: Vec<Vec<i16>>) -> Vec<i16> {
+    let area = |p: &[(f32, f32)]| p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f32>() / 2.0;
+    let holds = |p: &[(f32, f32)], (x, y): (f32, f32)| {
+        p.iter().zip(p.iter().cycle().skip(1)).filter(|(a, b)| (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)).count() % 2 == 1
+    };
+    // What is filled goes clockwise, y being up; a hole the other way.
+    let (holes, parts): (Vec<_>, Vec<_>) = outlines.into_iter().map(|o| (corners(&o), o)).partition(|(p, _)| area(p) > 0.0);
+    let mut parts: Vec<(Vec<(f32, f32)>, Vec<i16>)> = parts;
+    for (hole, steps) in holes {
+        let around = parts.iter_mut().filter(|(p, _)| holds(p, hole[0])).min_by(|a, b| area(&a.0).abs().total_cmp(&area(&b.0).abs()));
+        if let Some((_, part)) = around {
+            part.extend(steps);
+        }
+    }
+    parts.into_iter().map(|(_, steps)| steps).collect::<Vec<_>>().join(&3)
 }
 
 fn colorref((r, g, b): Rgb) -> u32 {
@@ -327,6 +468,36 @@ impl Drop for Canvas {
             SelectObject(self.hdc, self.old_bitmap);
             DeleteObject(self.bitmap);
             DeleteDC(self.hdc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod letters_tests {
+    /// Every letter is there, in steps the mod knows. `DRIVEHUD_LETTERS_OUT`: a file they are written to, for the
+    /// pictures of the mod's own tests.
+    #[test]
+    fn the_letters_of_the_gauges_font() {
+        let n = super::letters();
+        assert!(n[0] == 2048 && (1000..2048).contains(&n[1]), "{:?}", &n[..2]);
+        let (mut at, mut seen) = (2, String::new());
+        while at < n.len() {
+            seen.push(n[at] as u8 as char);
+            assert!(n[at + 1] > 200 && n[at + 3] == 0, "{seen}");
+            let end = at + 3 + n[at + 2] as usize;
+            at += 3;
+            while at < end {
+                at += match n[at] {
+                    2 => 5,
+                    3 => 1,
+                    _ => 3,
+                };
+            }
+            assert_eq!(at, end, "{seen}");
+        }
+        assert_eq!(seen, "0123456789km/hpnRNPDOF");
+        if let Some(file) = std::env::var_os("DRIVEHUD_LETTERS_OUT") {
+            std::fs::write(file, n.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
         }
     }
 }

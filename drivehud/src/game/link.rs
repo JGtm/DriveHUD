@@ -36,6 +36,9 @@ pub type QueueAction = unsafe extern "C" fn(*const u8, usize) -> i32;
 pub type HostStore = extern "C" fn(crate::settings::Read, crate::settings::Write, crate::settings::Chose);
 /// `zrox_movie_job`: gets where the game's job for a movie went on to, gives what it is to call (`super::movies`).
 pub type MovieJob = extern "C" fn(usize) -> usize;
+/// The speedometer's own `drivehud_choices` and `drivehud_letters` (its `choices.rs`).
+pub type Choices = extern "C" fn(u32) -> u32;
+pub type Letters = unsafe extern "C" fn(*const i16, usize) -> i32;
 /// `extern "C" fn() -> i32` (Z-ROX's `zrox_unload`).
 pub type Unload = extern "C" fn() -> i32;
 
@@ -51,6 +54,8 @@ pub struct Loaded {
     pub queue_action: Option<QueueAction>,
     pub host_store: Option<HostStore>,
     pub movie_job: Option<MovieJob>,
+    pub choices: Option<Choices>,
+    pub letters: Option<Letters>,
     pub unload: Option<Unload>,
 }
 
@@ -99,13 +104,15 @@ pub fn load(folder: &Path) -> Result<Loaded, String> {
         return Err(format!("Windows did not load {}: {}", path.display(), std::io::Error::last_os_error()));
     }
     // SAFETY: an image the system loader just mapped.
-    let (link, entry, queue, store, movies, unload) = unsafe {
+    let (link, entry, queue, store, movies, choices, letters, unload) = unsafe {
         (
             find_export(module, LINK_EXPORT),
             find_export(module, HOOK_EXPORT),
             find_export(module, ACTION_EXPORT),
             find_export(module, STORE_EXPORT),
             find_export(module, MOVIE_JOB_EXPORT),
+            find_export(module, "drivehud_choices"),
+            find_export(module, "drivehud_letters"),
             find_export(module, UNLOAD_EXPORT),
         )
     };
@@ -130,7 +137,11 @@ pub fn load(folder: &Path) -> Result<Loaded, String> {
         host_store: store.map(|f| unsafe { std::mem::transmute::<usize, HostStore>(f) }),
         // SAFETY: as above.
         movie_job: movies.map(|f| unsafe { std::mem::transmute::<usize, MovieJob>(f) }),
+        // SAFETY: the speedometer's own, with these signatures.
+        choices: choices.map(|f| unsafe { std::mem::transmute::<usize, Choices>(f) }),
         // SAFETY: as above.
+        letters: letters.map(|f| unsafe { std::mem::transmute::<usize, Letters>(f) }),
+        // SAFETY: as the first ones.
         unload: unload.map(|f| unsafe { std::mem::transmute::<usize, Unload>(f) }),
     })
 }
@@ -206,8 +217,13 @@ mod tests {
         let m = load(&dir).expect("loads");
         assert!(m.path.starts_with(&dir));
         assert!(m.entry > m.base && m.link > m.base);
-        assert!(m.queue_action.is_some() && m.unload.is_some() && m.host_store.is_some() && m.movie_job.is_some(), "a current Z-ROX mod");
+        assert!(m.queue_action.is_some() && m.unload.is_some() && m.host_store.is_some() && m.movie_job.is_some() && m.choices.is_some() && m.letters.is_some(), "a current Z-ROX mod");
         assert!(super::super::mem::executable_image(m.entry), "its code is executable where Windows mapped it");
+        // What is asked before it is linked must do without the game: it has no memory of its own to get yet.
+        let numbers: &'static [i16] = crate::draw::letters().leak();
+        // SAFETY: numbers that stay, and how many.
+        assert_eq!(unsafe { m.letters.unwrap()(numbers.as_ptr(), numbers.len()) }, 1);
+        assert_eq!(m.choices.unwrap()(0), 0, "not started");
         // Loading it again (same bytes): the file is left as it is.
         let again = load(&dir).expect("again");
         assert_eq!(again.base, m.base, "the same module");

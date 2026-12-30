@@ -7,3 +7,8 @@ pub mod gauge;
 pub mod list;
 
 pub use list::{ListKind, ListMenu, ListRow};
+
+/// The letters of the gauge's font, for the mod (`canvas::letters`).
+pub fn letters() -> Vec<i16> {
+    canvas::letters()
+}

@@ -172,6 +172,13 @@ fn steps() -> Result<Attached, String> {
     if let Some(keep) = m.host_store {
         keep(crate::settings::read, crate::settings::write, crate::settings::chose);
     }
+    if let Some(take) = m.letters {
+        // The mod only keeps where they are: it reads them once it draws.
+        let numbers: &'static [i16] = crate::draw::letters().leak();
+        // SAFETY: numbers that stay, and how many.
+        let given = unsafe { take(numbers.as_ptr(), numbers.len()) } != 0;
+        crate::log!("game: the gauge's own letters {} the mod", if given { "given to" } else { "are not there for" });
+    }
     let values = link::values(base, h.timestamp, state.calls, &config);
     if let Err(e) = link::fill(&m, &values) {
         block.free();
@@ -192,6 +199,9 @@ fn steps() -> Result<Attached, String> {
         block.free();
         m.release();
         return Err(e);
+    }
+    if let Some(choices) = m.choices {
+        crate::native_menu::start(choices);
     }
     crate::log!("game: hook in at the pad-input job's call (its start left as it was, no thread halted)");
     match m.movie_job.ok_or_else(|| "the mod does not ask for it".into()).and_then(|take| movies::hook(base, |went| take(went))) {

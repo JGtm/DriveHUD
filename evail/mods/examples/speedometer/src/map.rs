@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use zrox::Game;
 
 use crate::hud::{self, Ask};
@@ -74,6 +76,14 @@ impl Lines {
     }
 }
 
+/// Where the minimap ends in parts of the height, as last told ([`right`]); 0 not known.
+static RIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// The minimap's right edge in parts of the HUD's height, once it was measured.
+pub fn right() -> Option<f32> {
+    Some(f32::from_bits(RIGHT.load(Ordering::Relaxed))).filter(|r| *r > 0.0)
+}
+
 #[derive(Default)]
 pub struct State {
     next: u64,
@@ -100,6 +110,7 @@ pub fn step(g: &Game<'_>, s: &mut State, beside: bool) {
             (s.wide, s.lines) = (f.wide, Lines::default());
         } else if let Some(right) = s.lines.take(found.map(|f| f.at)) {
             zrox::log!("speedometer: the minimap ends at {:.4} of the HUD's height, the HUD {:.4} wide", right, s.wide);
+            RIGHT.store(right.to_bits(), Ordering::Relaxed);
             zrox::speedo::minimap(right, s.wide);
         }
     }

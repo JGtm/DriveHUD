@@ -129,6 +129,7 @@ pub fn answers(g: &Game<'_>, number: u32) -> Option<Vec<Found>> {
 
 /// The game has moved the movie in `view` on, on this thread.
 fn in_job(view: usize) {
+    crate::map_movie::in_job(view);
     if OPEN.load(Ordering::Acquire) == 0 {
         return;
     }

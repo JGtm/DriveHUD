@@ -102,6 +102,8 @@ pub struct State {
     /// The electric car's power as it shows ([`power`], evened out), and whether its first was written to the log.
     power: f32,
     powered: bool,
+    /// What the last reading shows on the minimap, if it can (`crate::map_form`).
+    pub on_map: Option<crate::map_form::Shown>,
 }
 
 /// Whether the car stands in P (2026-12-28).
@@ -332,11 +334,17 @@ pub struct Show {
     pub meters: bool,
     /// Not in first person, where the car has a dashboard of its own.
     pub hide_in_first_person: bool,
+    /// The arc on the minimap is picked, and the game draws it: the host does not then.
+    pub map_form: bool,
+    /// It is the one in pieces, for the revs.
+    pub map_pieces: bool,
+    pub by_game: bool,
 }
 
 /// One reading: the gauge for the vehicle the player is in, or hidden.
 pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
-    let Show { on, keys, mph, meters, hide_in_first_person } = *show;
+    let Show { on, keys, mph, meters, hide_in_first_person, map_form, map_pieces, by_game } = *show;
+    s.on_map = None;
     let now = g.now_ms();
     let dt = if s.last_ms == 0 { 100 } else { now.saturating_sub(s.last_ms).min(1000) as u32 };
     s.last_ms = now;
@@ -443,7 +451,8 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
     let forward_gears = v.forward_gears();
     let electric = motor && is_electric(s.electric, v.electric_mark(), forward_gears);
     let power = if electric && running { s.power(g, handle, along, dt) } else { electric.then_some(0.0) };
-    speedo::meters(if meters && motor { speedo::Meters { power, ..s.meters(g, &v, handle, electric) } } else { speedo::Meters::default() });
+    let stores = if (meters || map_form) && motor { speedo::Meters { power, ..s.meters(g, &v, handle, electric) } } else { speedo::Meters::default() };
+    speedo::meters(stores);
     // The key panel shows them, and the gauge's lamps.
     let car = motor && kind != Kind::Motorcycle;
     let functions = s.flat.sure(crate::functions::state(g, &v, car, motor), dt);
@@ -485,6 +494,15 @@ pub fn step(g: &Game<'_>, s: &mut State, show: &Show) -> zrox::Result<Flow> {
     // The horizon of the dashboard and the head-up display, and how far a motorcycle leans.
     let turned = if flying || kind == Kind::Motorcycle { v.rotation().ok() } else { None };
     speedo::attitude(turned.map_or(f32::NAN, |t| t.pitch.to_degrees()), turned.map_or(f32::NAN, |t| t.roll.to_degrees()));
+    if map_form && crate::map_form::fits(kind) {
+        // A car's box counts reverse among its gears, a motorcycle's its first as 0.
+        let gears = if electric { 0 } else { forward_gears.unwrap_or(0) + i32::from(kind == Kind::Motorcycle) };
+        s.on_map = Some(crate::map_form::from_reading(&r, gears, &stores, map_pieces));
+        if by_game {
+            speedo::show(None);
+            return Ok(Flow::Continue);
+        }
+    }
     speedo::show(Some(&r));
     Ok(Flow::Continue)
 }

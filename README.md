@@ -3,7 +3,7 @@
 ![Evail's DriveHUD](images/banner-speedometer.jpg)
 
 **Evail's DriveHUD** is a speedometer and GPS HUD mod for GTA VI on PC:
-a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
+a speedometer in six styles, your GPS route next to it and out in the world, a key panel for the
 vehicle's functions and a small settings menu of its own (F3). It is one file, `drivehud.dll`, for the `mods` folder
 of [larp-more-better](https://github.com/larp-more-better/larp-more-better), Vodka Continued, Suspect, vodka and other Windows ports of the game that load mods.
 It replaces none of their files, so it works beside other mods and goes on working after an update.
@@ -35,9 +35,11 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 - **Speedometer** while you're in a vehicle: a dial for each kind of vehicle
   (car, motorcycle, bicycle, boat, plane, helicopter ...), with gear and RPM in cars.
 - **Put it where you like**: *Move* in the menu, then the arrow keys, the d-pad or the left stick. It can't end up outside the picture. There are five fixed places too: lower right (the default), lower middle, beside the minimap (it follows the minimap's size), lower left (for playing with the minimap off) and right middle.
-- **Four styles**: *Standard* (a dial), *Minimal* (the numbers and the lamps that are on),
+- **Six styles**: *Standard* (a dial), *Minimal* (the numbers and the lamps that are on),
   *Dashboard* (two round dials, speed and RPM, with the lamps between them) and *Windshield* (no box,
-  only light on the glass).
+  only light on the glass), and two that are joined to the minimap: *Map arc* (the dial's arc round the map's
+  corner, for the speed) and *Map arc, revs* (the same arc in pieces, for the revs). Those two show the gear, petrol, engine and
+  nitrous too, and have one place and one size. Planes and helicopters keep the dial.
 - **Petrol and engine**: how much is left in the tank and how whole the engine is, in every style but *Minimal*.
   *Dashboard* and *Windshield* have the nitrous too, when the car has it. A meter turns amber and then red when it runs low, and
   the nitrous lights up while you use it.
@@ -62,6 +64,7 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
   down after it.
 - **Hidden in cutscenes**, in the pause menu, on the full map, while the idle camera wanders and while the screen is black, with the key panel.
 - **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
+- **In the game's own settings**, if you like: with [Native Settings](https://gitlab.com/rdtg/native-settings) the main choices are there too, see below.
 - **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
 - **km/h or mph**.
 - **Four sizes**: 80, 100, 125 or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
@@ -131,6 +134,8 @@ Another mod that is not here will most likely work too, it has just not been tri
 
 **Overlays**: ReShade 6.9.1 has been run in the game together with DriveHUD, and the overlays of Steam, the NVIDIA App, Discord and RivaTuner in a test window. If another program takes over the game's picture, DriveHUD notices and takes its place back after a few seconds.
 
+**With Native Settings** (optional, for playing with a controller): copy the section in [`install/native-settings.xml`](install/native-settings.xml) into a tab of your `NativeSettings.xml` while the game is closed. The speedometer's style, position, size and units, and whether it hides in first person, are then in the game's own settings. DriveHUD keeps them in `DriveHUD.ini` beside `NativeSettings.xml`, and its own menu and that page always say the same. Without Native Settings no such file is made.
+
 ## Download (no building)
 
 1. Install one of the ports above the normal way, and check that the game runs.
@@ -196,6 +201,7 @@ is open, the game gets neither the keyboard, the mouse nor the controller.
   the vehicle menu open. The other places on the screen do not need this. It does the same in a smaller picture
   if it cannot see the interface there either. A race in 4K is not tried yet: its lap and time may end up behind it.
 - With a **native renderer** (Vodka Continued has one, Victory Bogdy is one) the speedometer can't see what the game shows behind it: there too it stands a little higher from the start.
+- *Map arc* and *Map arc, revs* need a **16:9 picture**. In any other, the *Standard* dial shows.
 - **While the menu is open** the speedometer stands still, also when a message comes up behind it. It makes way when you close the menu.
 - **High beams** stay on only while the headlights are on (H). Without them the game gives a short flash.
 - A **PlayStation controller** that the port reads by itself (larp-more-better, Vodka Continued, LarpCity) can't open the menu. Use the keyboard.
@@ -210,6 +216,8 @@ is open, the game gets neither the keyboard, the mouse nor the controller.
 - **[CptnTrainer](https://github.com/CptnMathh/CptnTrainer)** by CptnMathh (GPL-3.0-or-later): the vehicle list and the way the game's commands are called.
 - **[GPS Heads-Up Display](https://github.com/garuspl/gta6-gps-hud)** by garuspl, a mod for VISE that had the route as arrows on the road first: which of the game's own markers they are, and where the route lies in memory, were learned from it. No code from it is used here.
 - **[MKTrainerVI](https://github.com/mikakod/MKTrainerVI)** by mikakod (GPL-3.0): how the game is asked whether the player is in first person.
+- **DriveHUD, Minimap Edition** by asymm (GPL-3.0-or-later), in the [PengVIn community mods](https://git.gtahub.st/pengvin-community/pengvin-community-mods): the idea of a speedometer joined to the minimap, the way the game itself draws it there, the plate's outline, and an arc that grows wider towards its end. The two map arcs are drawn anew after it.
+- **[Barlow](https://github.com/jpt/barlow)** by the Barlow Project Authors (SIL Open Font License 1.1, `evail/mods/examples/speedometer/FONTS-OFL.txt`): the map arcs' letters where Windows does not give the gauge's own.
 - **VIctory** by Marvisak, which Z-ROX was built with.
 
 ## License

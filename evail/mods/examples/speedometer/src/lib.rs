@@ -13,11 +13,15 @@
 
 extern crate alloc;
 
+mod choices;
 mod corner;
 mod functions;
 mod gauge;
+mod glyphs;
 mod hud;
 mod map;
+mod map_form;
+mod map_movie;
 mod natives;
 mod route;
 mod vehicle_kinds;
@@ -113,12 +117,27 @@ fn take_place(g: &Game<'_>) -> Result<()> {
 const SIZES: [(u32, &str); 4] = [(80, "Small"), (100, "Normal"), (125, "Large"), (150, "Extra large")];
 
 /// The Style row's styles, as the host knows them, and their names.
-const STYLES: [(u32, &str); 4] = [
+const STYLES: [(u32, &str); 6] = [
     (zrox::speedo::STANDARD, "Standard"),
     (zrox::speedo::MINIMAL, "Minimal"),
     (zrox::speedo::DASHBOARD, "Dashboard"),
     (zrox::speedo::WINDSHIELD, "Windshield"),
+    (ON_MAP, "Map arc"),
+    (REVS_ON_MAP, "Map arc, revs"),
 ];
+/// The arc joined to the minimap (2026-12-30), which the game draws (`map_movie`): the host has no such style. Where
+/// it can't be, as for an aircraft, the standard gauge shows.
+const ON_MAP: u32 = 4;
+/// The same in slanted pieces, for the revs.
+const REVS_ON_MAP: u32 = 5;
+
+fn is_on_map(style: u32) -> bool {
+    matches!(style, ON_MAP | REVS_ON_MAP)
+}
+
+fn style_now() -> u32 {
+    STYLES[STYLE.load(Relaxed) % STYLES.len()].0
+}
 
 /// The Background row's steps in percent, and their names.
 const BACKGROUNDS: [(u32, &str); 4] = [(100, "Frosted"), (65, "Light"), (30, "Clear"), (0, "Off")];
@@ -134,6 +153,8 @@ fn style_told(style: u32) -> &'static str {
     match style {
         zrox::speedo::MINIMAL => "The numbers, and the lamps that are on.",
         zrox::speedo::DASHBOARD => "Two dials as in a real car, with fuel, engine and nitrous.",
+        ON_MAP => "The dial's arc round the minimap's corner. It has one place and one size.",
+        REVS_ON_MAP => "The same arc in pieces, for the revs. It has one place and one size.",
         zrox::speedo::WINDSHIELD => "Numbers on the screen without a box, with fuel, engine and nitrous.",
         _ => "A dial made for what you drive, with fuel and engine.",
     }
@@ -262,8 +283,12 @@ fn register(m: &mut Mod) {
         let mut route = route::State::default();
         let mut corner = corner::State::default();
         let mut map = map::State::default();
+        let (mut movie, mut by_game) = (map_movie::State::default(), false);
         hud::start();
         g.every(1, move |g| {
+            if let Err(e) = take_choices(g) {
+                zrox::log!("choices: not kept: {e:?}");
+            }
             let clean = CLEAN.load(Relaxed);
             let show = gauge::Show {
                 on: SPEEDO_ON.load(Relaxed) && !clean,
@@ -271,18 +296,23 @@ fn register(m: &mut Mod) {
                 mph: MPH.load(Relaxed),
                 meters: STYLES[STYLE.load(Relaxed) % STYLES.len()].0 != zrox::speedo::MINIMAL,
                 hide_in_first_person: HIDE_FIRST_PERSON.load(Relaxed),
+                map_form: is_on_map(style_now()),
+                map_pieces: style_now() == REVS_ON_MAP,
+                by_game,
             };
             let arrows = ARROWS[ARROWS_AT_TURN.load(Relaxed) % ARROWS.len()].0;
             route::step(g, &mut route, &mut gauge, show.on && ROUTE_HUD.load(Relaxed), ROUTE_ROAD.load(Relaxed) && !clean, arrows);
             if gauge::step(g, &mut gauge, &show).is_err() {
                 zrox::speedo::show(None);
+                gauge.on_map = None;
             }
+            by_game = map_movie::step(g, &mut movie, gauge.on_map.take(), map::right());
             // Kept also when the menu closed at once.
             if let Err(e) = take_place(g) {
                 zrox::log!("position: not kept: {e:?}");
             }
             corner::step(g, &mut corner);
-            map::step(g, &mut map, show.on && PLACES[PLACE.load(Relaxed) % PLACES.len()].0 == zrox::speedo::BESIDE_MAP);
+            map::step(g, &mut map, show.on && (show.map_form || PLACES[PLACE.load(Relaxed) % PLACES.len()].0 == zrox::speedo::BESIDE_MAP));
             Ok(Flow::Continue)
         });
         Ok(())
@@ -293,13 +323,55 @@ fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
+/// Takes what the host's other menu has changed, and tells it how things stand (`choices`).
+fn take_choices(g: &Game<'_>) -> Result<()> {
+    if let Some(new) = choices::wanted() {
+        let store = g.store();
+        let on = new.style != choices::NO_GAUGE;
+        if SPEEDO_ON.swap(on, Relaxed) != on {
+            store.set("speedometer", on)?;
+        }
+        // Each of those the lists have; a place of one's own only where there is one.
+        let own = own_place().is_some();
+        for (at, to, key) in [
+            (&STYLE, STYLES.iter().position(|s| s.0 == new.style), "style"),
+            (&PLACE, PLACES.iter().position(|p| p.0 == new.place && (p.0 != zrox::speedo::OWN || own)), "position"),
+            (&SIZE, SIZES.iter().position(|s| s.0 == new.size), "size"),
+        ] {
+            if to.is_some_and(|to| at.swap(to, Relaxed) != to) {
+                store.set(key, match key { "style" => new.style, "position" => new.place, _ => new.size })?;
+            }
+        }
+        if MPH.swap(new.mph, Relaxed) != new.mph {
+            store.set("mph", new.mph)?;
+        }
+        if HIDE_FIRST_PERSON.swap(new.hide_in_first_person, Relaxed) != new.hide_in_first_person {
+            store.set("hide_in_first_person", new.hide_in_first_person)?;
+        }
+        send_layout();
+        zrox::log!("from the game's settings: speedometer {}, {}, {}", on_off(on), STYLES[STYLE.load(Relaxed) % STYLES.len()].1, PLACES[PLACE.load(Relaxed) % PLACES.len()].1);
+    }
+    choices::tell(choices_now());
+    Ok(())
+}
+
+fn choices_now() -> choices::Choices {
+    choices::Choices {
+        style: if SPEEDO_ON.load(Relaxed) { style_now() } else { choices::NO_GAUGE },
+        place: PLACES[PLACE.load(Relaxed) % PLACES.len()].0,
+        size: SIZES[SIZE.load(Relaxed) % SIZES.len()].0,
+        mph: MPH.load(Relaxed),
+        hide_in_first_person: HIDE_FIRST_PERSON.load(Relaxed),
+    }
+}
+
 /// Tells the host where to draw the gauge and the menu, and how big.
 fn send_layout() {
     let (place, _) = PLACES[PLACE.load(Relaxed) % PLACES.len()];
     let (percent, _) = SIZES[SIZE.load(Relaxed) % SIZES.len()];
     zrox::speedo::own_place(own_place());
     zrox::speedo::layout(place, percent);
-    zrox::speedo::style(STYLES[STYLE.load(Relaxed) % STYLES.len()].0);
+    zrox::speedo::style(if is_on_map(style_now()) { zrox::speedo::STANDARD } else { style_now() });
     zrox::speedo::route_strip(ROUTE_HUD.load(Relaxed));
     zrox::speedo::look(BACKGROUND.load(Relaxed), PARKED[WHEN_PARKED.load(Relaxed) % PARKED.len()].0);
 }
@@ -357,8 +429,22 @@ fn row(item: Item) -> Row {
     }
 }
 
+/// Whether a row does nothing with the arc on the minimap: such a row is not shown then.
+fn is_for_the_box(item: Item) -> bool {
+    matches!(item, Item::Background | Item::Size | Item::Place | Item::Move | Item::Parked | Item::RouteHud | Item::Keys)
+}
+
+/// The rows of a page that do something now.
+fn items(page: usize) -> impl Iterator<Item = Item> {
+    items_with(page, is_on_map(style_now()))
+}
+
+fn items_with(page: usize, on_map: bool) -> impl Iterator<Item = Item> {
+    PAGES.get(page).map_or(&[][..], |p| p.2).iter().copied().filter(move |&i| !(on_map && is_for_the_box(i)))
+}
+
 fn rows(page: usize) -> Vec<Row> {
-    PAGES[page].2.iter().map(|&item| row(item)).collect()
+    items(page).map(row).collect()
 }
 
 fn page(page: usize) -> Page {
@@ -367,7 +453,7 @@ fn page(page: usize) -> Page {
 
 /// The row picked on a page.
 fn item_at(page: u32, row: usize) -> Option<Item> {
-    PAGES.get(page as usize)?.2.get(row).copied()
+    items(page as usize).nth(row)
 }
 
 /// Shows what the rows of the open page are set to now.
@@ -569,6 +655,17 @@ mod tests {
         labels.dedup();
         assert_eq!(labels.len(), all, "a label on two pages");
         assert_eq!(all, 26);
+    }
+
+    /// Fewer rows with the arc on the minimap, and each still does what it says.
+    #[test]
+    fn with_the_arc_only_the_rows_that_do_something() {
+        let of = |page: usize| items_with(page, true).collect::<Vec<_>>();
+        assert_eq!(of(1), [Item::Style, Item::Units]);
+        assert_eq!(of(2), [Item::FirstPerson, Item::Clean]);
+        assert_eq!(of(3), [Item::RouteWorld, Item::Arrows]);
+        assert_eq!(of(4).len(), FUNCTIONS.len());
+        assert!((0..PAGES.len()).all(|p| items_with(p, false).count() == PAGES[p].2.len()));
     }
 
     #[test]

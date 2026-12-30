@@ -1,0 +1,38 @@
+    <section label="Speedometer">
+      <row label="Speedometer" help="Map arc: joined to the minimap, in one place and size; planes and helicopters keep the dial. Counts at once, no restart needed."
+           mode="restart" file="DriveHUD.ini" key="gauge" kind="choice" default="standard">
+        <choice value="off" label="Off" />
+        <choice value="arc" label="Map arc" />
+        <choice value="arc_revs" label="Map arc, revs" />
+        <choice value="standard" label="Standard" />
+        <choice value="minimal" label="Minimal" />
+        <choice value="dashboard" label="Dashboard" />
+        <choice value="windshield" label="Windshield" />
+      </row>
+      <row label="Position" help="With a map arc, only for planes and helicopters. Counts at once, no restart needed."
+           mode="restart" file="DriveHUD.ini" key="position" kind="choice" default="lower_right">
+        <choice value="lower_right" label="Lower right" />
+        <choice value="lower_middle" label="Lower middle" />
+        <choice value="beside_map" label="Beside the minimap" />
+        <choice value="lower_left" label="Lower left" />
+        <choice value="right_middle" label="Right middle" />
+        <choice value="custom" label="Where you moved it" />
+      </row>
+      <row label="Size" help="With a map arc, only for planes and helicopters. Counts at once, no restart needed."
+           mode="restart" file="DriveHUD.ini" key="size" kind="choice" default="100">
+        <choice value="80" label="80 %" />
+        <choice value="100" label="100 %" />
+        <choice value="125" label="125 %" />
+        <choice value="150" label="150 %" />
+      </row>
+      <row label="Units" help="Boats stay in knots. Counts at once, no restart needed."
+           mode="restart" file="DriveHUD.ini" key="mph" kind="choice" default="0">
+        <choice value="0" label="km/h" />
+        <choice value="1" label="mph" />
+      </row>
+      <row label="Hide in first person" help="Vehicles have a dashboard of their own there. Counts at once, no restart needed."
+           mode="restart" file="DriveHUD.ini" key="hide_in_first_person" kind="toggle" default="1">
+        <choice value="0" label="Off" />
+        <choice value="1" label="On" />
+      </row>
+    </section>
