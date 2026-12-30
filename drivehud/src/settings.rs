@@ -60,7 +60,7 @@ fn before(exe_dir: &Path, named: Option<PathBuf>) -> Option<(PathBuf, Vec<u8>)> 
 fn kept() -> Option<(PathBuf, Vec<u8>)> {
     newest(&places()).or_else(|| {
         let exe = std::env::current_exe().ok()?;
-        before(exe.parent()?, std::env::var_os("LARP_GAME_DIR").map(PathBuf::from))
+        before(exe.parent()?, crate::port::switch_os("GAME_DIR").map(PathBuf::from))
     })
 }
 

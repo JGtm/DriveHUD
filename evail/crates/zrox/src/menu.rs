@@ -21,6 +21,12 @@ pub trait MenuHandler {
     /// Reacts to what the player chose: run something, [`Menu::push`] a page, update rows after a
     /// search, or [`Menu::close`].
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()>;
+    /// The row of the first page that opens the page the row `label` is on, for a hotkey kept with the row's
+    /// label alone (2026-12-28); `None` when that is the first page itself, or the menu keeps whole paths.
+    fn page_of(&self, label: &str) -> Option<&'static str> {
+        let _ = label;
+        None
+    }
 }
 
 /// What the player did in the menu.

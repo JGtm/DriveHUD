@@ -6,10 +6,17 @@
 use super::*;
 
 /// The trainer's bits of the vehicle functions ([`Gauge::functions`]) and their icons, in the
-/// order the lamps stand.
-const LAMPS: [(&str, u32); 6] = [("highbeam", 1), ("hazard", 2), ("lock", 32), ("trunk", 8), ("hood", 16), ("windows", 4)];
+/// order the lamps stand; and the turn signals, which stand at the ends.
+const LAMPS: [(&str, u32); 8] = [("highbeam", 1), ("hazard", 2), ("lock", 32), ("windows", 4), ("door", DOOR), ("trunk", TRUNK), ("hood", HOOD), ("tyre", TYRE)];
+pub(super) const TRUNK: u32 = 8;
+pub(super) const HOOD: u32 = 16;
+pub(super) const DOOR: u32 = 512;
+pub(super) const TYRE: u32 = 1024;
 const HAZARD: u32 = 2;
-const GREEN: Col = rgb(96, 226, 138);
+const LEFT: (&str, u32) = ("indicator_left", 128);
+const RIGHT: (&str, u32) = ("indicator_right", 256);
+const BLINKING: u32 = HAZARD | LEFT.1 | RIGHT.1;
+pub(super) const GREEN: Col = rgb(96, 226, 138);
 const NEEDLE: Col = rgb(255, 92, 70);
 const SKY: Col = rgb(62, 132, 214);
 const GROUND: Col = rgb(138, 96, 58);
@@ -64,9 +71,14 @@ fn height(g: &Gauge) -> i32 {
     g.height_m.unwrap_or(g.altitude_m).max(0)
 }
 
-/// The icons of the functions that are on; the hazard lights' blinks.
-fn lit_lamps(g: &Gauge) -> Vec<&'static str> {
-    LAMPS.iter().filter(|&&(_, bit)| g.functions & bit != 0 && (bit != HAZARD || g.blink)).map(|&(name, _)| name).collect()
+/// Whether the lamp for `bit` gives light now: the turn signals and the hazard lights blink.
+fn lit_now(g: &Gauge, bit: u32) -> bool {
+    g.functions & bit != 0 && (bit & BLINKING == 0 || g.blink)
+}
+
+/// Of `lamps`, those whose function is on, each with whether it gives light now: one that blinks keeps its place.
+fn lamps_on(g: &Gauge, lamps: impl IntoIterator<Item = (&'static str, u32)>) -> Vec<(&'static str, bool)> {
+    lamps.into_iter().filter(|&(_, bit)| g.functions & bit != 0).map(|(name, bit)| (name, lit_now(g, bit))).collect()
 }
 
 // ---- Minimal --------------------------------------------------------------------------------
@@ -95,11 +107,13 @@ fn minimal(g: &Gauge, k: f32, family: Family, b: Col, on: &mut Sheet) -> Option<
     }
     // As many of the lamps as fit between the two, from the right.
     let (s, left) = (20.0 * k, 34.0 * k + nw + uw);
-    for name in lit_lamps(g) {
+    for (name, lights) in lamps_on(g, [RIGHT, LEFT].into_iter().chain(LAMPS)) {
         if right - s < left {
             break;
         }
-        icon(&mut l, name, (right - s / 2.0, mid), s, lit(name));
+        if lights {
+            icon(&mut l, name, (right - s / 2.0, mid), s, lit(name));
+        }
         right -= s + 7.0 * k;
     }
     Some(l)
@@ -118,6 +132,8 @@ struct Dial {
     div: f32,
     /// Where its red zone begins.
     red: Option<f32>,
+    /// Where its zero stands: below it is an electric car's braking, in green.
+    zero: f32,
 }
 
 const FROM: f32 = 135.0;
@@ -125,7 +141,7 @@ const SPAN: f32 = 270.0;
 
 fn dial(l: &mut Layer, pen: &mut Pen, k: f32, d: &Dial, a: Col, b: Col) {
     let ((cx, cy), r) = (d.at, d.r);
-    let frac = (d.value / d.max).clamp(0.0, 1.0);
+    let (frac, zero) = ((d.value / d.max).clamp(0.0, 1.0), d.zero / d.max);
     let track = r - 6.0 * k;
     // The face in the map's land colour, its rim, the red zone and the fill along the rim.
     l.ring((cx, cy), r / 2.0, r, 0.0, 360.0, 1.0);
@@ -134,9 +150,17 @@ fn dial(l: &mut Layer, pen: &mut Pen, k: f32, d: &Dial, a: Col, b: Col) {
         let f = (red / d.max).clamp(0.0, 1.0);
         l.arc((cx, cy), track, 5.0 * k, FROM + SPAN * f, SPAN * (1.0 - f), 0.85, |_| RED);
     }
-    l.arc((cx, cy), track, 5.0 * k, FROM, SPAN * frac, 1.0, |t| {
-        if d.red.is_some_and(|red| t * frac * d.max >= red) { RED } else { mix(a, b, t * frac) }
-    });
+    if zero > 0.0 {
+        l.arc((cx, cy), track, 5.0 * k, FROM, SPAN * zero, 0.35, |_| GREEN);
+    }
+    if frac < zero {
+        l.arc((cx, cy), track, 5.0 * k, FROM + SPAN * frac, SPAN * (zero - frac), 1.0, |_| GREEN);
+    } else {
+        l.arc((cx, cy), track, 5.0 * k, FROM + SPAN * zero, SPAN * (frac - zero), 1.0, |t| {
+            let at = zero + t * (frac - zero);
+            if d.red.is_some_and(|red| at * d.max >= red) { RED } else { mix(a, b, at) }
+        });
+    }
     let face = Face::ui(12.0 * k, true);
     for i in 0..=(d.max / d.step).round() as i32 * 2 {
         let v = i as f32 * d.step / 2.0;
@@ -146,9 +170,9 @@ fn dial(l: &mut Layer, pen: &mut Pen, k: f32, d: &Dial, a: Col, b: Col) {
         let (outer, len) = (track - 5.0 * k, if major { 9.0 } else { 5.0 } * k);
         let col = if red { deep(RED) } else { INK };
         l.line((cx + c * outer, cy + s * outer), (cx + c * (outer - len), cy + s * (outer - len)), if major { 2.2 } else { 1.3 } * k, col, if major { 0.85 } else { 0.45 });
-        if major {
+        if major && v >= d.zero {
             let lr = track - 25.0 * k;
-            pen.text(l, &format!("{}", (v / d.div) as u32), face, cx + c * lr, cy + s * lr, 0.5, if red { deep(RED) } else { INK_SOFT }, 1.0);
+            pen.text(l, &format!("{}", ((v - d.zero) / d.div) as u32), face, cx + c * lr, cy + s * lr, 0.5, if red { deep(RED) } else { INK_SOFT }, 1.0);
         }
     }
 }
@@ -163,19 +187,27 @@ fn needle(l: &mut Layer, k: f32, d: &Dial) {
     l.circle((cx, cy), 3.2 * k, PAPER, 1.0);
 }
 
-/// The rev counter's dial for `g` at `at`.
+/// The rev counter's dial for `g` at `at`, or an electric car's power in percent.
 fn rev_dial(g: &Gauge, at: (f32, f32), r: f32) -> Dial {
+    if let Some(power) = g.power {
+        let max = 100.0 / (1.0 - NO_POWER);
+        return Dial { at, r, value: power_at(power) * max, max, step: 25.0, div: 1.0, red: None, zero: NO_POWER * max };
+    }
     let redline = g.redline as f32;
     let max = (redline * 1.12 / 1000.0).ceil() * 1000.0;
     let step = if max > 10_000.0 { 2000.0 } else { 1000.0 };
-    Dial { at, r, value: g.rpm.unwrap_or(0) as f32, max: (max / step).ceil() * step, step, div: 1000.0, red: Some(redline) }
+    Dial { at, r, value: g.rpm.unwrap_or(0) as f32, max: (max / step).ceil() * step, step, div: 1000.0, red: Some(redline), zero: 0.0 }
 }
 
 /// The light that says it is time to shift: red from a tenth under the redline. The redline is the
 /// engine's rev limit since v2.0 (6400 in a Dubsta, whose gearbox shifts at 5952 at full throttle):
-/// the light comes on just before the gearbox shifts when driving hard.
+/// the light comes on just before the gearbox shifts when driving hard. Never without a gear to shift
+/// from: backing up; and there is none in an electric car.
 fn shift_light(l: &mut Layer, g: &Gauge, at: (f32, f32), k: f32) {
-    let on = g.rpm.unwrap_or(0) as f32 >= g.redline as f32 * 0.9;
+    if g.electric {
+        return;
+    }
+    let on = g.gear.is_some_and(|n| n > 0) && g.rpm.unwrap_or(0) as f32 >= g.redline as f32 * 0.9;
     if on {
         l.circle(at, 8.5 * k, RED, 0.35);
     }
@@ -187,8 +219,13 @@ fn metered(g: &Gauge) -> bool {
     g.fuel.is_some() || g.engine.is_some() || g.nitrous.is_some()
 }
 
+/// The icon of what it runs on.
+fn tank(g: &Gauge) -> &'static str {
+    if g.electric { "battery" } else { "fuel" }
+}
+
 /// The strip's height, and its middle from the plate's lower edge.
-const STRIP: f32 = 30.0;
+pub(super) const STRIP: f32 = 30.0;
 const STRIP_MID: f32 = 22.0;
 /// The nitrous's colour, and its light while it is on.
 const NITROUS: Col = rgb(84, 168, 255);
@@ -217,11 +254,11 @@ fn meter(l: &mut Layer, k: f32, name: &str, (x0, x1): (f32, f32), y: f32, percen
 
 /// The petrol, the nitrous and the engine in their places (`None`: no room for it) at the height
 /// `y`. Light while all is well, amber when it runs low, red when it is nearly gone.
-fn meters(l: &mut Layer, g: &Gauge, k: f32, y: f32, fuel: (f32, f32), nitrous: (f32, f32), engine: (f32, f32)) {
+pub(super) fn meters(l: &mut Layer, g: &Gauge, k: f32, y: f32, fuel: (f32, f32), nitrous: (f32, f32), engine: (f32, f32)) {
     let state = |v: u8, amber: u8, red: u8| if v <= red { RED } else if v <= amber { AMBER } else { INK };
     if let Some(v) = g.fuel {
         let c = state(v, 25, 10);
-        meter(l, k, "fuel", fuel, y, v, c, c);
+        meter(l, k, tank(g), fuel, y, v, c, c);
     }
     if let Some(v) = g.nitrous {
         let c = if g.boosting { BOOST } else { NITROUS };
@@ -243,7 +280,7 @@ fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Op
     let r = 92.0 * k;
     let (speed, top) = (in_unit(g, g.kmh), in_unit(g, g.top_kmh));
     let (max, step) = scale_of(top, unit_f(g, 240.0), unit_f(g, 60.0));
-    let left = Dial { at: (112.0 * k, 135.0 * k), r, value: speed as f32, max, step, div: 1.0, red: None };
+    let left = Dial { at: (112.0 * k, 135.0 * k), r, value: speed as f32, max, step, div: 1.0, red: None, zero: 0.0 };
     let right = rev_dial(g, (l.w as f32 - 112.0 * k, 135.0 * k), r);
     dial(&mut l, &mut pen, k, &left, a, b);
     dial(&mut l, &mut pen, k, &right, a, b);
@@ -251,8 +288,9 @@ fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Op
     pen.text(&mut l, &speed.to_string(), Face::ui(30.0 * k, true), lx, ly + 43.0 * k, 0.5, INK, 1.0);
     pen.text(&mut l, unit(g), Face::ui(12.0 * k, true), lx, ly + 66.0 * k, 0.5, INK_SOFT, 1.0);
     let (rx, ry) = right.at;
-    pen.text(&mut l, "x1000", Face::ui(12.0 * k, true), rx, ry + 47.0 * k, 0.5, INK_SOFT, 1.0);
-    pen.text(&mut l, "rpm", Face::ui(12.0 * k, true), rx, ry + 63.0 * k, 0.5, INK_SOFT, 1.0);
+    let [over, under] = if g.power.is_some() { ["%", "power"] } else { ["x1000", "rpm"] };
+    pen.text(&mut l, over, Face::ui(12.0 * k, true), rx, ry + 47.0 * k, 0.5, INK_SOFT, 1.0);
+    pen.text(&mut l, under, Face::ui(12.0 * k, true), rx, ry + 63.0 * k, 0.5, INK_SOFT, 1.0);
     needle(&mut l, k, &left);
     needle(&mut l, k, &right);
     shift_light(&mut l, g, (rx, ry - 38.0 * k), k);
@@ -260,7 +298,7 @@ fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Op
     arrows(&mut l, g, k, (mid, 62.0 * k), 33.0 * k);
     gear_badge(&mut l, &mut pen, g, k, (mid, 114.0 * k), (58.0 * k, 56.0 * k), b);
     for (i, (name, bit)) in LAMPS.iter().enumerate() {
-        let at = (mid + (i % 3) as f32 * 30.0 * k - 30.0 * k, (171.0 + (i / 3) as f32 * 31.0) * k);
+        let at = (mid + (i % 4) as f32 * 29.0 * k - 43.5 * k, (171.0 + (i / 4) as f32 * 31.0) * k);
         lamp(&mut l, g, name, *bit, at, 22.0 * k);
     }
     // Under each dial its own: the petrol, the engine; the nitrous between them.
@@ -269,13 +307,12 @@ fn dashboard(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Op
     Some(l)
 }
 
-/// Both indicators `off` from `x`, green while the hazard lights blink.
+/// Both indicators `off` from `x`, each green while it blinks, or both with the hazard lights.
 fn arrows(l: &mut Layer, g: &Gauge, k: f32, (x, y): (f32, f32), off: f32) {
-    let on = g.functions & HAZARD != 0 && g.blink;
-    for (name, d) in [("left", -1.0), ("right", 1.0)] {
+    for ((_, bit), d) in [(LEFT, -1.0), (RIGHT, 1.0)] {
+        let on = lit_now(g, HAZARD | bit);
         let p = |dx: f32, dy: f32| (x + d * (off + dx * k), y + dy * k);
         let (c, al) = if on { (GREEN, 1.0) } else { (INK, 0.16) };
-        let _ = name;
         l.poly(&[p(13.0, 0.0), p(1.0, -10.5), p(1.0, 10.5)], c, al);
         l.poly(&[p(1.0, -4.5), p(-10.0, -4.5), p(-10.0, 4.5), p(1.0, 4.5)], c, al);
     }
@@ -283,7 +320,7 @@ fn arrows(l: &mut Layer, g: &Gauge, k: f32, (x, y): (f32, f32), off: f32) {
 
 /// A warning lamp: its icon in its colour while on, a shadow of it while off.
 fn lamp(l: &mut Layer, g: &Gauge, name: &str, bit: u32, at: (f32, f32), s: f32) {
-    if g.functions & bit != 0 && (bit != HAZARD || g.blink) {
+    if lit_now(g, bit) {
         icon(l, name, at, s, lit(name));
         return;
     }
@@ -315,6 +352,40 @@ fn gear_badge(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, at: (f32, f32), s
     pen.text(l, &text, Face::ui(if text.len() > 1 { 19.0 } else { 36.0 } * k, true), at.0, at.1, 0.5, DARK, if text == "OFF" { 0.6 } else { 1.0 });
 }
 
+/// How far a motorcycle leans, seen from behind: an arc `r` from `at` with marks upright and every 30 degrees, lit
+/// from upright to where the rider is, and the degrees under it. `glow`: light on the screen, without a plate.
+pub(super) fn lean(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, at: (f32, f32), r: f32, c: impl Fn(f32) -> Col, glow: bool) {
+    const MOST: f32 = 60.0;
+    let Some(roll) = g.roll else { return };
+    // Rolled over it lies, and says no more than that.
+    let lean = f32::from(roll).clamp(-MOST, MOST);
+    let ink = if glow { GLOW } else { INK };
+    if glow {
+        l.arc(at, r, 7.5 * k, 270.0 - MOST, 2.0 * MOST, 0.4, |_| DARK);
+    }
+    l.arc(at, r, 3.5 * k, 270.0 - MOST, 2.0 * MOST, if glow { 0.35 } else { 0.2 }, |_| ink);
+    if lean != 0.0 {
+        l.arc(at, r, 3.5 * k, 270.0 + lean.min(0.0), lean.abs(), 1.0, |_| c(lean.abs() / MOST));
+    }
+    for mark in [-60.0f32, -30.0, 0.0, 30.0, 60.0] {
+        let (s, co) = (270.0 + mark).to_radians().sin_cos();
+        let (from, to) = (r + 3.0 * k, r + if mark == 0.0 { 7.5 } else { 6.0 } * k);
+        l.line((at.0 + co * from, at.1 + s * from), (at.0 + co * to, at.1 + s * to), 1.5 * k, ink, if mark == 0.0 { 0.9 } else { 0.5 });
+    }
+    let (s, co) = (270.0 + lean).to_radians().sin_cos();
+    let tip = (at.0 + co * r, at.1 + s * r);
+    l.circle(tip, 5.2 * k, DARK, 0.92);
+    l.circle(tip, 3.4 * k, PAPER, 1.0);
+    let (text, face) = (format!("{}\u{b0}", roll.unsigned_abs().min(90)), Face::ui(r * 0.62, true));
+    // The sign of degrees hangs to the right: the number itself stands in the middle.
+    let x = at.0 + r * 0.08;
+    if glow {
+        glow_text(l, pen, k, &text, face, x, at.1 - r * 0.12, 0.5, ink);
+    } else {
+        pen.text(l, &text, face, x, at.1 - r * 0.12, 0.5, ink, 1.0);
+    }
+}
+
 /// A motorcycle's dashboard: one large rev counter with the speed in it.
 fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> Option<Layer> {
     let (mut l, mut pen) = plated(g, 300.0, if metered(g) { 262.0 + STRIP } else { 262.0 }, k, tag, a, on);
@@ -329,9 +400,12 @@ fn rev_counter(g: &Gauge, k: f32, tag: &str, a: Col, b: Col, on: &mut Sheet) -> 
     pen.text(&mut l, unit(g), Face::ui(14.0 * k, true), mid, 175.0 * k, 0.5, INK_SOFT, 1.0);
     gear_badge(&mut l, &mut pen, g, k, (mid, 218.0 * k), (46.0 * k, 44.0 * k), b);
     shift_light(&mut l, g, (mid, 96.0 * k), k);
+    arrows(&mut l, g, k, (mid, 96.0 * k), 25.0 * k);
+    lean(&mut l, &mut pen, g, k, (36.0 * k, 77.0 * k), 25.0 * k, |t| mix(a, b, t), false);
     let right = l.w as f32 - 26.0 * k;
     lamp(&mut l, g, "highbeam", 1, (26.0 * k, 238.0 * k), 22.0 * k);
     lamp(&mut l, g, "hazard", HAZARD, (right, 238.0 * k), 22.0 * k);
+    lamp(&mut l, g, "tyre", TYRE, (right, 56.0 * k), 22.0 * k);
     let (w, y) = (l.w as f32, l.h as f32 - STRIP_MID * k);
     if g.nitrous.is_some() {
         meters(&mut l, g, k, y, (16.0 * k, 98.0 * k), (109.0 * k, 191.0 * k), (w - 98.0 * k, w - 16.0 * k));
@@ -484,8 +558,34 @@ fn glow_icon(l: &mut Layer, k: f32, name: &str, at: (f32, f32), s: f32, c: Col) 
     icon(l, name, at, s, c);
 }
 
+/// The petrol, the nitrous and the engine as thin lines of light along the arc round `at`, which they stand `r`
+/// from: what is left of each, in colour when it runs low.
+fn thin_meters(l: &mut Layer, g: &Gauge, k: f32, at: (f32, f32), r: f32) {
+    let state = |v: u8, amber: u8, red: u8| if v <= red { RED } else if v <= amber { AMBER } else { GLOW };
+    let nitrous = if g.boosting { BOOST } else { mix(NITROUS, PAPER, 0.25) };
+    // Each from its left end to its right, in degrees left of straight down.
+    let all = [
+        (tank(g), g.fuel, (19.5f32, 7.5f32), g.fuel.map(|v| state(v, 25, 10))),
+        ("nitrous", g.nitrous, (5.6, -5.6), g.nitrous.map(|v| if v == 0 { INK_SOFT } else { nitrous })),
+        ("motor", g.engine, (-7.5, -19.5), g.engine.map(|v| state(v, 60, 35))),
+    ];
+    for (name, percent, (from, to), c) in all {
+        let (Some(percent), Some(c)) = (percent, c) else { continue };
+        let (s, co) = (90.0 + from - 0.9).to_radians().sin_cos();
+        glow_icon(l, k, name, (at.0 + r * co, at.1 + r * s), 16.0 * k, c);
+        let (from, span) = (from - 2.6, from - 2.6 - to);
+        let full = span * f32::from(percent.min(100)) / 100.0;
+        l.arc(at, r, 6.0 * k, 90.0 + from - span, span, 0.4, |_| DARK);
+        l.arc(at, r, 2.4 * k, 90.0 + from - span, span, 0.35, |_| c);
+        if full > 0.0 {
+            l.arc(at, r, 3.6 * k, 90.0 + from - full, full, 1.0, |_| c);
+        }
+    }
+}
+
 fn windshield(g: &Gauge, k: f32, family: Family, on: &mut Sheet) -> Option<Layer> {
-    let (mut l, mut pen) = blank(400.0, 178.0, k, on);
+    let below = if metered(g) { 28.0 } else { 0.0 };
+    let (mut l, mut pen) = blank(400.0, 178.0 + below, k, on);
     let mid = l.w as f32 / 2.0;
     let (speed, unit_name) = main_speed(g, family);
     let nw = glow_text(&mut l, &mut pen, k, &speed.to_string(), Face::ui(88.0 * k, true), mid, 56.0 * k, 0.5, GLOW);
@@ -502,12 +602,12 @@ fn windshield(g: &Gauge, k: f32, family: Family, on: &mut Sheet) -> Option<Layer
         _ => {}
     }
     // A thin shallow arc under the speed: the revs, or the speed where the game gives no revs.
-    let (frac, red) = if revs_known(g) {
+    let (frac, red, zero) = if revs_known(g) {
         let d = rev_dial(g, (0.0, 0.0), 1.0);
-        (d.value / d.max, Some(g.redline as f32 / d.max))
+        (d.value / d.max, d.red.map(|_| g.redline as f32 / d.max), d.zero / d.max)
     } else {
         let (max, _) = scale_of(g.top_kmh, 120.0, 40.0);
-        (g.kmh as f32 / max, None)
+        (g.kmh as f32 / max, None, 0.0)
     };
     let (frac, r, half) = (frac.clamp(0.0, 1.0), 470.0 * k, 20.0f32);
     let at = (mid, 128.0 * k - r);
@@ -518,12 +618,25 @@ fn windshield(g: &Gauge, k: f32, family: Family, on: &mut Sheet) -> Option<Layer
         l.arc(at, r, 5.0 * k, 90.0 - half, 2.0 * half * (1.0 - red), 0.9, |_| RED);
     }
     let over = red.is_some_and(|red| frac >= red);
-    l.arc(at, r, 5.0 * k, 90.0 + half - 2.0 * half * frac, 2.0 * half * frac, 1.0, |_| if over { RED } else { GLOW });
-    let lamps = lit_lamps(g);
+    let (low, high) = (frac.min(zero), frac.max(zero));
+    l.arc(at, r, 5.0 * k, 90.0 + half - 2.0 * half * high, 2.0 * half * (high - low), 1.0, |_| if over { RED } else if frac < zero { GREEN } else { GLOW });
+    if zero > 0.0 {
+        let (s, c) = (90.0 + half - 2.0 * half * zero).to_radians().sin_cos();
+        l.line((at.0 + c * (r - 7.0 * k), at.1 + s * (r - 7.0 * k)), (at.0 + c * (r + 7.0 * k), at.1 + s * (r + 7.0 * k)), 2.4 * k, GLOW, 1.0);
+    }
+    if metered(g) {
+        thin_meters(&mut l, g, k, at, r + 27.0 * k);
+    }
+    if family == Family::Motorcycle {
+        lean(&mut l, &mut pen, g, k, (352.0 * k, 66.0 * k), 30.0 * k, |_| GLOW, true);
+    }
+    let lamps = lamps_on(g, [LEFT].into_iter().chain(LAMPS).chain([RIGHT]));
     let (s, gap) = (22.0 * k, 12.0 * k);
     let mut x = mid - (lamps.len() as f32 * (s + gap) - gap) / 2.0 + s / 2.0;
-    for name in lamps {
-        glow_icon(&mut l, k, name, (x, 156.0 * k), s, lit(name));
+    for (name, lights) in lamps {
+        if lights {
+            glow_icon(&mut l, k, name, (x, (156.0 + below) * k), s, lit(name));
+        }
         x += s + gap;
     }
     // No glass and no ink that turns dark by day: light at every hour.

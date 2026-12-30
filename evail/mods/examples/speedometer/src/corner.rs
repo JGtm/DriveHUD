@@ -3,12 +3,14 @@
 //! On an output of 2160 lines and more the port shows the game's picture with its interface in it
 //! already, and the host cannot tell the two apart. A message on the phone, or a race's place, then lay
 //! half under the speedometer. The HUD's movies know what they draw where: ActionScript's
-//! `hitTestPoint` tells for a point. It takes some 70 us in the game's thread, so one point is asked
+//! `hitTestPoint` tells for a point (`hud` asks it where that is safe). It takes some 70 us, so one point is asked
 //! about ten times a second, on the line the speedometer's bottom stands on there, only while the host
 //! asks; more of them only while something is met. (A line of choices is too thin and too short to be
 //! met for sure.)
 
-use zrox::{Game, GameMovie, MovieArg, MovieValue};
+use zrox::Game;
+
+use crate::hud::{self, Ask};
 
 /// Between two readings.
 const EVERY_MS: u64 = 100;
@@ -27,8 +29,8 @@ const AGAIN: u32 = 10;
 #[derive(Default)]
 pub struct State {
     next: u64,
-    /// The HUD's movies met, and the size of their stage.
-    stages: alloc::vec::Vec<(usize, [f32; 2])>,
+    /// The question the HUD has not answered yet.
+    asked: Option<u32>,
     told: Option<f32>,
     /// Readings in a row that met something.
     met: u32,
@@ -36,7 +38,7 @@ pub struct State {
 
 /// The upper edge of what is met on [`LINE`] (0 the output's top, 1 its bottom); `known` if it is not to
 /// be measured.
-fn top(hit: &mut impl FnMut(f32, f32) -> bool, known: Option<f32>) -> Option<f32> {
+pub fn top(hit: &mut impl FnMut(f32, f32) -> bool, known: Option<f32>) -> Option<f32> {
     if !ACROSS.iter().all(|&x| hit(x, LINE)) {
         return None;
     }
@@ -59,52 +61,28 @@ fn top(hit: &mut impl FnMut(f32, f32) -> bool, known: Option<f32>) -> Option<f32
     Some(top - STEP)
 }
 
-fn number(v: zrox::Result<MovieValue>) -> f32 {
-    match v {
-        Ok(MovieValue::Num(n)) => n as f32,
-        Ok(MovieValue::Int(n)) => n as f32,
-        Ok(MovieValue::UInt(n)) => n as f32,
-        _ => 0.0,
-    }
-}
-
-fn stage(g: &Game<'_>, s: &mut State, m: &GameMovie) -> [f32; 2] {
-    if let Some((_, size)) = s.stages.iter().find(|(c, _)| *c == m.component) {
-        return *size;
-    }
-    let size = ["root.stage.stageWidth", "root.stage.stageHeight"].map(|p| number(g.game_movie_get(m, p)));
-    if size[0] > 0.0 && size[1] > 0.0 {
-        s.stages.push((m.component, size));
-    }
-    size
-}
-
-/// One reading, when it is time for one.
+/// One reading, when it is time for one: the HUD is asked, and its answer read at one of the next calls.
 pub fn step(g: &Game<'_>, s: &mut State) {
+    if let Some(number) = s.asked {
+        let Some(said) = hud::answers(g, number) else { return };
+        s.asked = None;
+        tell(s, said.iter().map(|f| f.at).reduce(f32::min));
+    }
     let now = g.now_ms();
     if now < s.next {
         return;
     }
     s.next = now + EVERY_MS;
-    let measured = s.met < MEASURED || s.met % AGAIN == 0;
-    let known = s.told.filter(|_| !measured);
-    let found = zrox::speedo::corner_asked().filter(|left| *left < ACROSS[0]).and_then(|_| {
-        let mut highest: Option<f32> = None;
-        for m in g.game_movies().iter().filter(|m| m.name == "hud") {
-            let [w, h] = stage(g, s, m);
-            if w <= 0.0 || h <= 0.0 {
-                continue;
-            }
-            let mut hit = |x: f32, y: f32| {
-                let at = [MovieArg::Num((x * w).into()), MovieArg::Num((y * h).into()), MovieArg::Bool(true)];
-                matches!(g.game_movie_call(m, "root.hitTestPoint", &at, None), Ok(MovieValue::Bool(true)))
-            };
-            if let Some(y) = top(&mut hit, known) {
-                highest = Some(highest.map_or(y, |t| t.min(y)));
-            }
-        }
-        highest
-    });
+    if zrox::speedo::corner_asked().is_some_and(|left| left < ACROSS[0]) {
+        let measured = s.met < MEASURED || s.met % AGAIN == 0;
+        s.asked = hud::ask(g, Ask::CornerTop { known: s.told.filter(|_| !measured) });
+    }
+    if s.asked.is_none() {
+        tell(s, None);
+    }
+}
+
+fn tell(s: &mut State, found: Option<f32>) {
     if found.is_some() != s.told.is_some() {
         match found {
             Some(y) => zrox::log!("speedometer: the game shows something in its corner, from {:.3} of the height down", y),

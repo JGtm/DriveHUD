@@ -119,7 +119,14 @@ impl<'g> Vehicle<'g> {
         unsafe { zrox_rt::engine::vehicle_drivetrain(veh) }
     }
 
-    /// How many forward gears it has (1 in most electric cars). `None` for vehicles without a gearbox.
+    /// Whether the game marks it as electric (see [`zrox_rt::engine::vehicle_electric_mark`] for how sure that is).
+    pub fn electric_mark(&self) -> bool {
+        let Ok(veh) = self.live() else { return false };
+        // SAFETY: as in `drivetrain`.
+        unsafe { zrox_rt::engine::vehicle_electric_mark(veh) }.unwrap_or(false)
+    }
+
+    /// How many forward gears it has (1 or 2 in electric cars). `None` for vehicles without a gearbox.
     pub fn forward_gears(&self) -> Option<i32> {
         let veh = self.live().ok()?;
         // SAFETY: as in `drivetrain`.

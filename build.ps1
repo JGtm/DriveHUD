@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-Builds Evail's DriveHUD from source: drivehud.dll, a mod for the mods folder of vodka and larp-more-better.
+Builds Evail's DriveHUD from source: drivehud.dll, a mod for the mods folder of the game's Windows ports.
 
 .DESCRIPTION
 1. Builds the DriveHUD mod (evail\mods\examples\speedometer): the part that runs in the game.
-2. Builds drivehud.dll (drivehud\), which carries that mod. When vodka starts, drivehud.dll waits
+2. Builds drivehud.dll (drivehud\), which carries that mod. When the port starts, drivehud.dll waits
    for the game, checks its build in memory, links the mod into it and draws the HUD.
 
-Result: out\drivehud.dll. Put it in the mods folder of vodka (beside vodka.exe) or larp-more-better (beside larp-launcher.exe).
+Result: out\drivehud.dll. Put it in the port's mods folder (README.md says where that is).
 
 With -Release it makes the ready-made download as well: out\evail-drivehud-<Version>.zip with
 install.cmd, uninstall.cmd, files\drivehud.dll and files\setup.ps1.
@@ -27,11 +27,11 @@ The DriveHUD version written into the download's name and text.
 .\build.ps1
 
 .EXAMPLE
-.\build.ps1 -Release -Version v2.2.2
+.\build.ps1 -Release -Version v3.0.0
 #>
 param(
     [switch]$Release,
-    [string]$Version = 'v2.2.2'
+    [string]$Version = 'v3.0.0'
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -97,7 +97,7 @@ Copy-Item (Join-Path $here 'drivehud\target\x86_64-pc-windows-msvc\release\drive
 
 if (-not $Release) {
     Step 'Done'
-    "out\drivehud.dll is ready. Copy it into the mods folder of vodka or larp-more-better"
+    "out\drivehud.dll is ready. Copy it into the port's mods folder"
     "(make the folder if it is not there), then start the game as usual: the speedometer shows in a vehicle,"
     "and F3 (or right stick held in, then d-pad down) opens its menu."
     return
@@ -127,26 +127,26 @@ foreach ($f in @(('install.cmd', $dir), ('uninstall.cmd', $dir), ('setup.ps1', $
 }
 $txt = @"
 Evail's DriveHUD $Version
-A speedometer in four styles, your GPS route, a key panel and a small settings menu (F3), for GTA VI in
-vodka and larp-more-better. It is a mod in their mods folder: it replaces none of their files, works beside
-other mods, and goes on working after an update.
+A speedometer in four styles, your GPS route, a key panel and a small settings menu (F3), for GTA VI on PC.
+It is a mod for the mods folder of larp-more-better, Vodka Continued, Suspect, vodka and other Windows ports:
+it replaces none of their files, works beside other mods, and goes on working after an update.
 
 INSTALL
-1. Install vodka or larp-more-better, and check that the game runs.
-   DriveHUD is made for the game's build 1.0.2.1 and tested with vodka v0.8.1 and v0.9.0 and
-   larp-more-better v0.8.1, v0.9.0 and v0.9.1.
+1. Install your port, and check that the game runs.
+   DriveHUD is made for the game's build 1.0.2.1 and tested with larp-more-better v0.9.1, Vodka Continued
+   v1.1.4 (its native renderer too), Suspect v3.1.1, clancy-larp v3.1.8 and Victory Bogdy v3.4.1.
 2. Unzip this download to a folder, and double-click install.cmd.
-   It finds vodka and larp-more-better (or asks for the folder) and puts drivehud.dll in the mods folder.
+   It finds the port (or asks for its folder) and puts drivehud.dll in the mods folder.
    Coming from DriveHUD 1.x? It also puts vodka's own vodka.exe back and deletes evail.bin.
    Your keys and settings stay.
 3. Start the game as usual and get in a vehicle: the speedometer shows. F3 opens its menu
-   (on a controller: hold the right stick in FIRST, then press d-pad down). Style, Position and Size
-   in the menu change how it looks, move it and make it bigger or smaller.
+   (on a controller: hold the right stick in FIRST, then press d-pad down). On its Look page Style, Size
+   and Position change how it looks and where it is, and Move puts it anywhere with the arrow keys.
    Another key for the menu: go to its Menu key row, press Enter and then the key you want.
 
 BY HAND
-Copy files\drivehud.dll into the mods folder (make it if it is not there). For vodka that is beside
-vodka.exe, for larp-more-better beside larp-launcher.exe.
+Copy files\drivehud.dll into the mods folder (make it if it is not there). For larp-more-better that is
+beside larp-launcher.exe, for vodka and Vodka Continued beside the program, for Suspect in the main folder.
 Coming from DriveHUD 1.x: also rename vodka.exe.original back to vodka.exe, and delete evail.bin.
 
 TURN OFF OR REMOVE
@@ -157,7 +157,7 @@ Send DriveHUD.log from the mods folder: https://github.com/evaildev/DriveHUD/iss
 
 ABOUT THESE FILES
 install.cmd, uninstall.cmd  start files\setup.ps1, plain text you can read. It needs no administrator
-                            rights and changes only the folder of vodka or larp-more-better.
+                            rights and changes only the port's folder.
 files\drivehud.dll          DriveHUD, built from source with build.ps1 in the repository below.
                             It reads the game in memory: no game files are in this download.
 SHA256SUMS.txt              checksums of the files.

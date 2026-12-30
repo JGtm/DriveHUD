@@ -16,10 +16,11 @@
 //! [`attach`] returns it.
 
 mod check;
-mod find;
+pub(crate) mod find;
 mod iat;
 pub(crate) mod link;
 mod mem;
+mod movies;
 pub mod page;
 mod patch;
 
@@ -193,6 +194,10 @@ fn steps() -> Result<Attached, String> {
         return Err(e);
     }
     crate::log!("game: hook in at the pad-input job's call (its start left as it was, no thread halted)");
+    match m.movie_job.ok_or_else(|| "the mod does not ask for it".into()).and_then(|take| movies::hook(base, |went| take(went))) {
+        Ok((went, entry)) => crate::log!("game: the mod asks the HUD's movies in the game's own job for them ({entry:#x}, then {went:#x})"),
+        Err(e) => crate::log!("game: the HUD's movies are not asked (the game's job for them: {e}): the minimap counts as the large one"),
+    }
 
     let a = Attached {
         base,
@@ -267,6 +272,7 @@ pub(crate) mod tests {
             return;
         }
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _page = crate::host::ONE_PAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Hold the preferred base, so the loader must move the image.
         // SAFETY: a plain reservation (it may fail if something is there already, which moves it too).
         unsafe { VirtualAlloc(0x1_4000_0000 as *const _, 0x1_0000, MEM_RESERVE, PAGE_NOACCESS) };
@@ -295,6 +301,11 @@ pub(crate) mod tests {
         assert_eq!(a.resume, module + 0x04FB_D310);
         assert!(mem::executable(a.relay) && mem::executable(entry));
         assert!(entry > a.mod_base && entry < a.mod_base + 0x100_0000);
+        // The job that moves a movie of the interface on: its call goes to the mod as well.
+        let job = module + zrox_layout::game::UI_SCENE_JOB.rva as usize;
+        let relay = movies::goes_to(job, mem::bytes(job, 48).unwrap()).expect("the job as the game has it, up to its call");
+        let entry = patch::unpack(mem::bytes(relay, patch::RELAY).unwrap()).unwrap();
+        assert!(relay != a.relay && mem::executable(entry) && entry > a.mod_base && entry < a.mod_base + 0x100_0000);
         // The mod's link block, filled.
         // SAFETY: the mod's export.
         let link = unsafe { zrox_rt::hot::find_export(a.mod_base, zrox_layout::LINK_EXPORT) }.unwrap();

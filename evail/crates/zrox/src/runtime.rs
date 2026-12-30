@@ -828,8 +828,11 @@ impl Runtime {
     /// picked the rows of `path` (labels split by U+001F) one after another: submenus open on a
     /// menu of its own that is never shown, the last row is selected (a toggle flips).
     fn run_path(&mut self, path: &str, now: u64) {
-        let labels: Vec<&str> = path.split(char::from(0x1f_u8)).filter(|l| !l.is_empty()).collect();
+        let mut labels: Vec<&str> = path.split(char::from(0x1f_u8)).filter(|l| !l.is_empty()).collect();
         let Some(mr) = &mut self.menu else { return };
+        if labels.len() == 1 {
+            labels.splice(0..0, mr.handler.page_of(labels[0]));
+        }
         if labels.is_empty() || mr.menu.is_open() || mr.prompt.is_some() {
             return;
         }
@@ -1147,7 +1150,10 @@ mod pad_share {
     /// Tells the host whether the menu is open, with a heartbeat so a gone menu ends the hold.
     /// The menu's look goes first, so a host that saw the heartbeat move knows it.
     pub fn set_open(page: usize, open: bool) {
+        // The player's own place before the layout that has the gauge there.
+        word(page, OWN_PLACE).store(super::OWN_PLACE.load(Ordering::Relaxed), Ordering::Release);
         word(page, LAYOUT).store(super::LAYOUT.load(Ordering::Relaxed), Ordering::Release);
+        word(page, LOOK).store(super::LOOK.load(Ordering::Relaxed), Ordering::Release);
         let (hour, minute) = zrox_rt::engine::clock();
         word(page, CLOCK).store(if hour < 24 && minute < 60 { hour * 60 + minute + 1 } else { 0 }, Ordering::Release);
         word(page, MENU_LOOK).store(super::MENU_LOOK.load(Ordering::Relaxed), Ordering::Release);
@@ -1277,10 +1283,14 @@ mod pad_share {
     const NAV_TURN_AT: usize = 1760;
 
     // 2026-12-22: the dashboard's meters (crate::speedo::meters), and, from the
-    // host, the mods beside this one (1768 is free).
+    // host, the mods beside this one.
     const METERS: usize = 1764;
+    // 2026-12-28 (crate::speedo::look): how much of the glass behind the gauge is left out, in percent, and in
+    // the next byte how much of the gauge goes while the vehicle is parked.
+    const LOOK: usize = 1768;
     const BESIDE: usize = 1772;
     const BESIDE_ARROWS: u32 = 2;
+    const BESIDE_MISSION: u32 = 4;
     // 2026-12-23 (crate::speedo::corner): from the host, the left edge of the corner it wants looked at
     // (ten-thousandths of the width, 0 not now); to it, the upper edge of what the game shows there
     // (ten-thousandths of the height, 0 nothing).
@@ -1289,6 +1299,17 @@ mod pad_share {
     // 2026-12-28 (crate::speedo::minimap): where the minimap ends (high half) and how wide the HUD is, in
     // ten-thousandths of the HUD's height; 0 not known.
     const MINIMAP: usize = 1784;
+    // 2026-12-28 (crate::speedo::Meters::power): an electric car's power ([`super::power_word`]).
+    const POWER: usize = 1788;
+    // 2026-12-29 (crate::speedo::own_place): where the player has put the gauge ([`super::place_word`]), and,
+    // from the host, where they put it just now; 0 nowhere.
+    const OWN_PLACE: usize = 1792;
+    const PLACED: usize = 1796;
+
+    /// Where the player put the gauge just now, once.
+    pub fn take_placed(page: usize) -> u32 {
+        word(page, PLACED).swap(0, Ordering::AcqRel)
+    }
 
     /// Publishes the minimap's edge ([`super::minimap_word`]).
     pub fn write_minimap(page: usize, edge: u32) {
@@ -1306,13 +1327,14 @@ mod pad_share {
     }
 
     /// Publishes the meters ([`super::meters_word`]).
-    pub fn write_meters(page: usize, meters: u32) {
+    pub fn write_meters(page: usize, meters: u32, power: u32) {
         word(page, METERS).store(meters, Ordering::Relaxed);
+        word(page, POWER).store(power, Ordering::Relaxed);
     }
 
-    /// Whether the host says that another mod lays arrows on the road.
-    pub fn arrows_beside(page: usize) -> bool {
-        word(page, BESIDE).load(Ordering::Relaxed) & BESIDE_ARROWS != 0
+    /// Whether the host says that another mod lays arrows on the road, on a `mission`'s route or the player's own.
+    pub fn arrows_beside(page: usize, mission: bool) -> bool {
+        word(page, BESIDE).load(Ordering::Relaxed) & if mission { BESIDE_MISSION } else { BESIDE_ARROWS } != 0
     }
 
     /// Publishes the route's strip: colour, metres left, turn, metres to it.
@@ -1377,6 +1399,37 @@ pub(crate) static MENU_LOOK: core::sync::atomic::AtomicU32 = core::sync::atomic:
 /// Where and how big the host draws the gauge and its menu (crate::speedo::layout), written with
 /// each heartbeat.
 pub(crate) static LAYOUT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// How the host shows the gauge (crate::speedo::look), written with each heartbeat.
+pub(crate) static LOOK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Where the player has put the gauge themselves (crate::speedo::own_place), written with each heartbeat.
+pub(crate) static OWN_PLACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A place of the player's own in one word: each part (0 to 10000) and one, a half each; 0 is none.
+pub(crate) fn place_word(at: Option<(u32, u32)>) -> u32 {
+    at.map_or(0, |(x, y)| (x.min(10_000) + 1) << 16 | (y.min(10_000) + 1))
+}
+
+/// The other way round; nonsense is none.
+fn place_of(word: u32) -> Option<(u32, u32)> {
+    let part = |n: u32| n.checked_sub(1).filter(|n| *n <= 10_000);
+    Some((part(word >> 16)?, part(word & 0xFFFF)?))
+}
+
+/// Where the player put the gauge just now (crate::speedo::placed).
+pub fn placed() -> Option<(u32, u32)> {
+    place_of(pad_share::found().filter(|&p| pad_share::host_draws(p)).map(pad_share::take_placed)?)
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_goes_into_a_word_and_out_again() {
+    for at in [(0, 0), (10_000, 10_000), (1, 9_999), (4_321, 0)] {
+        assert_eq!(place_of(place_word(Some(at))), Some(at));
+    }
+    assert_eq!(place_word(None), 0);
+    assert_eq!((place_of(0), place_of(1), place_of(1 << 16), place_of(u32::MAX)), (None, None, None, None));
+    assert_eq!(place_of(place_word(Some((70_000, 5)))), Some((10_000, 5)));
+}
 
 /// Evail speedometer (2026-12-14): `Some(m/s)` shows the speed in the host's corner, `None` hides
 /// it. Does nothing until the host's page was found (or with a host that doesn't draw).
@@ -1398,22 +1451,34 @@ pub fn publish_attitude(pitch: f32, roll: f32) {
 }
 
 /// The dashboard's meters in one word: the petrol, the engine and the nitrous in whole percent and
-/// one (0: none), a byte each from the lowest on, and bit 24 while the nitrous is on.
+/// one (0: none), a byte each from the lowest on, bit 24 while the nitrous is on, and bit 25 when the petrol is
+/// a battery.
 fn meters_word(m: crate::speedo::Meters) -> u32 {
     let byte = |v: Option<f32>| v.filter(|v| v.is_finite()).map_or(0, |v| (v.clamp(0.0, 1.0) * 100.0 + 0.5) as u32 + 1);
-    byte(m.fuel) | byte(m.engine) << 8 | byte(m.nitrous) << 16 | u32::from(m.boosting) << 24
+    byte(m.fuel) | byte(m.engine) << 8 | byte(m.nitrous) << 16 | u32::from(m.boosting) << 24 | u32::from(m.electric) << 25
+}
+
+/// An electric car's power in whole percent and 1000, 0 for none.
+fn power_word(power: Option<f32>) -> u32 {
+    power.filter(|p| p.is_finite()).map_or(0, |p| (1000.5 + p.clamp(-1.0, 1.0) * 100.0) as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn a_power_and_none() {
+    assert_eq!([Some(1.0), Some(0.0), Some(-0.5), Some(-7.0), Some(f32::NAN), None].map(power_word), [1100, 1000, 950, 900, 0, 0]);
 }
 
 /// The dashboard's meters (crate::speedo::meters).
 pub fn publish_meters(m: crate::speedo::Meters) {
     if let Some(p) = pad_share::found().filter(|&p| pad_share::host_draws(p)) {
-        pad_share::write_meters(p, meters_word(m));
+        pad_share::write_meters(p, meters_word(m), power_word(m.power));
     }
 }
 
 /// Whether another mod lays arrows on the road (crate::speedo::arrows_elsewhere).
-pub fn arrows_elsewhere() -> bool {
-    pad_share::found().is_some_and(pad_share::arrows_beside)
+pub fn arrows_elsewhere(mission: bool) -> bool {
+    pad_share::found().is_some_and(|p| pad_share::arrows_beside(p, mission))
 }
 
 /// The left edge of the corner the host wants looked at (crate::speedo::corner_asked).

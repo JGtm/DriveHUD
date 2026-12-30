@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::draw::{ListKind, ListMenu, ListRow};
 use crate::screen::aside::Held;
-use crate::input::{A, B, DPAD_DOWN as DOWN, DPAD_LEFT, DPAD_UP as UP, LEFT_SHOULDER, RIGHT_SHOULDER, RIGHT_THUMB as RIGHT_STICK};
+use crate::input::{A, B, DPAD_DOWN as DOWN, DPAD_LEFT, DPAD_RIGHT, DPAD_UP as UP, LEFT_SHOULDER, RIGHT_SHOULDER, RIGHT_THUMB as RIGHT_STICK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
 
 
@@ -89,9 +89,14 @@ const NAV_LEFT: usize = 1752;
 const NAV_TURN: usize = 1756;
 const NAV_TURN_AT: usize = 1760;
 /// The dashboard's meters (zrox `speedo::meters`, 2026-12-22): the petrol, the engine and the
-/// nitrous in percent and one (0: none), a byte each, and bit 24 while the nitrous is on.
+/// nitrous in percent and one (0: none), a byte each, bit 24 while the nitrous is on, and bit 25 when the
+/// petrol is an electric car's battery.
 const METERS: usize = 1764;
-/// To the mod: what runs beside DriveHUD (`beside`): bit 0 x3GPS, bit 1 its arrows on the road.
+/// How the gauge shows (2026-12-28, zrox `speedo::look`): how much of the glass behind it is left out, in
+/// percent, and in the next byte how much of the gauge goes while the vehicle is parked.
+const LOOK: usize = 1768;
+/// To the mod: what runs beside DriveHUD (`beside`): bit 0 x3GPS, bit 1 its arrows on the road, bit 2 those on a
+/// mission's route too.
 const BESIDE: usize = 1772;
 /// Where the gauge cannot see what the game shows in its corner (2026-12-23, zrox `speedo::corner`): to
 /// the mod, the corner's left edge in ten-thousandths of the width (0: not now), and from it, the upper
@@ -101,8 +106,20 @@ const CORNER_TOP: usize = 1780;
 /// Where the game's minimap ends (high half) and how wide the HUD is (2026-12-28, zrox `speedo::minimap`), in
 /// ten-thousandths of the HUD's height; 0 not known.
 const MINIMAP: usize = 1784;
-/// The hazard lights' bit in [`SPEED_FUNCS`], and half their blink.
+/// An electric car's power (2026-12-28, zrox `runtime::power_word`): percent and 1000, below that while its motor
+/// brakes the car; 0 for none.
+const POWER: usize = 1788;
+/// Where the player has put the gauge themselves (2026-12-29, zrox `speedo::own_place`), as
+/// `screen::set_gauge_place` takes it, and, to the mod, where they put it just now (it takes that away).
+const OWN_PLACE: usize = 1792;
+const PLACED: usize = 1796;
+/// The layout word's place for it (zrox `speedo::OWN`).
+const OWN: u32 = 5;
+/// The hazard lights' bit in [`SPEED_FUNCS`], all that blink there (with the turn signals), and half their blink.
 const HAZARD: u32 = 2;
+const BLINKING: u32 = 2 | 128 | 256;
+/// What the Standard style has lamps for: something stands open (the trunk, the hood, a door), or a tyre is burst.
+const AMISS: u32 = 8 | 16 | 512 | 1024;
 const BLINK: Duration = Duration::from_millis(420);
 /// When the title's map has its day colours, in minutes since midnight (seen in the game).
 const MAP_DAY: std::ops::Range<u32> = 7 * 60 + 15..19 * 60 + 30;
@@ -154,15 +171,6 @@ fn keys_file(play: &std::path::Path, own: Option<&std::path::Path>) -> PathBuf {
     let first = play.join("evail-keys.ini");
     let others = [own.map(|o| o.join("evail-keys.ini")), Some(play.join("evail-taster.ini"))];
     if first.exists() { first } else { others.into_iter().flatten().find(|p| p.exists()).unwrap_or(first) }
-}
-
-/// The play folder: where bindings.ini and evail-keys.ini are, one up from vodka.exe when it sits
-/// in a `bin` folder, else beside it.
-pub fn play_folder() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bin = exe.parent()?.to_path_buf();
-    let in_bin = bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    Some(if in_bin { bin.parent().map(PathBuf::from).unwrap_or(bin) } else { bin })
 }
 
 /// Whether the mod is linked and the page made.
@@ -275,6 +283,13 @@ impl View {
         all.push(label.clone());
         Some(all.join(&SEP.to_string()))
     }
+}
+
+/// What a key is kept with for the row at `path`. The speedometer's rows each have a name of their own and are
+/// kept with it alone, whichever page of its menu they are on: the keys of the versions with one long list,
+/// and one written by hand with its page, stay good (2026-12-28). Evail's pages repeat names: the whole path.
+fn kept(path: &str, names_alone: bool) -> String {
+    if names_alone { path.rsplit(SEP).next().unwrap_or(path) } else { path }.to_owned()
 }
 
 // ---- Keys ---------------------------------------------------------------
@@ -550,12 +565,77 @@ struct State {
     pad_used: bool,
     /// A pad's button came once (said in the log).
     pad_seen: bool,
+    /// The player moves the gauge (the menu's Move row), and where they have put it until the mod says so too.
+    moving: Option<Moving>,
+    placed: Option<(u32, Instant)>,
     /// x3GPS, looked for now and then, and what was last found.
     beside: crate::beside::Beside,
     found: crate::beside::Found,
 }
 
+/// The gauge on its way to where the player wants it.
+#[derive(Default)]
+struct Moving {
+    /// Where it is (`screen::place_now`); `None` until it is drawn, on foot a gauge to show it with.
+    at: Option<(f32, f32)>,
+    /// The player has moved it: else it keeps the place it had.
+    moved: bool,
+    /// Since when a direction is held, and the last poll.
+    since: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Moving {
+    /// How far it goes at `now` with `way` held (right and down positive, up to 1), in parts of the
+    /// output's height: a small step at once, then on, faster and faster.
+    fn step(&mut self, way: [f32; 2], now: Instant) -> Option<(f32, f32)> {
+        let dt = self.last.replace(now).map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32().min(0.05));
+        if way == [0.0; 2] {
+            self.since = None;
+            return None;
+        }
+        let far = match self.since {
+            None => {
+                self.since = Some(now);
+                MOVE_STEP
+            }
+            Some(since) => {
+                let held = now.saturating_duration_since(since).as_secs_f32() - MOVE_WAITS;
+                if held <= 0.0 {
+                    return None;
+                }
+                dt * (MOVE_SLOW + (MOVE_FAST - MOVE_SLOW) * (held / MOVE_GAINS).min(1.0))
+            }
+        };
+        Some((way[0] * far, way[1] * far))
+    }
+}
+
+/// A tap moves the gauge so far, in parts of the output's height (2 pixels at 1440p); held for so long, in
+/// seconds, it goes on, and gets faster for so long, from so much of the height in a second to so much.
+const MOVE_STEP: f32 = 1.0 / 720.0;
+const MOVE_WAITS: f32 = 0.25;
+const MOVE_GAINS: f32 = 1.2;
+const MOVE_SLOW: f32 = 0.12;
+const MOVE_FAST: f32 = 0.9;
+/// The mod has the new place within this long, or never.
+const PLACED_WITHIN: Duration = Duration::from_secs(3);
+
+/// The way the arrows, the numeric pad's, the d-pad and the left stick point: right and down positive.
+fn direction(keys: &[u8], pad: u32, stick: [f32; 2]) -> [f32; 2] {
+    let on = |vks: [u8; 2], bit: u32| f32::from(u8::from(keys.iter().any(|k| vks.contains(k)) || pad & bit != 0));
+    let lean = |v: f32| if v.abs() < 0.3 { 0.0 } else { v };
+    [
+        (on([0x27, 0x66], DPAD_RIGHT) - on([0x25, 0x64], DPAD_LEFT) + lean(stick[0])).clamp(-1.0, 1.0),
+        (on([0x28, 0x62], DOWN) - on([0x26, 0x68], UP) - lean(stick[1])).clamp(-1.0, 1.0),
+    ]
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// One test at a time makes the page.
+#[cfg(test)]
+pub(crate) static ONE_PAGE: Mutex<()> = Mutex::new(());
 
 struct Guard(std::sync::MutexGuard<'static, Option<State>>);
 impl std::ops::Deref for Guard {
@@ -610,7 +690,8 @@ pub fn poll() {
     crate::input::look_again();
     let focused = crate::input::focused();
     let keys = if focused { crate::input::keys() } else { Vec::new() };
-    let (pad_buttons, left_y) = crate::input::pad();
+    let (pad_buttons, stick) = crate::input::pad();
+    let left_y = stick[1];
     let now = Instant::now();
     let menu = menu_vk();
     let mut s = lock();
@@ -654,10 +735,30 @@ pub fn poll() {
     s.focused = focused;
     let pressed: Vec<u8> = held.iter().copied().filter(|vk| !s.held.contains(vk) && !(back && keys.contains(vk))).collect();
     s.held = held.clone();
-    s.left_held = keys.contains(&0x25) || pad_buttons & DPAD_LEFT != 0;
+    // Not while the menu is open: the game does not get it then.
+    s.left_held = !open && (keys.contains(&0x25) || pad_buttons & DPAD_LEFT != 0);
     s.up_held = !open && (pad_buttons & UP != 0 || !keys.is_empty() && crate::bindings::now().holds("DpadUp", &keys));
     let shift = held.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
-    crate::screen::set_gauge_layout(word(LAYOUT).load(Ordering::Acquire));
+    if s.moving.is_some() {
+        if open { move_gauge(&mut s, direction(&keys, pad_buttons, stick), now) } else { put_gauge(&mut s, now) }
+    }
+    let layout = word(LAYOUT).load(Ordering::Acquire);
+    // Where it is being moved, or was put, until the mod has it there.
+    if s.placed.is_some_and(|(at, until)| {
+        let there = layout & 0xFF == OWN && word(OWN_PLACE).load(Ordering::Acquire) == at;
+        if !there && now >= until {
+            crate::log!("host: the new place was not taken");
+        }
+        there || now >= until
+    }) {
+        s.placed = None;
+    }
+    let moving = s.moving.as_ref().filter(|m| m.moved).and_then(|m| m.at).map(crate::screen::place_word);
+    let own = moving.or(s.placed.map(|(at, _)| at));
+    crate::screen::set_gauge_place(own.unwrap_or_else(|| word(OWN_PLACE).load(Ordering::Acquire)));
+    crate::screen::set_gauge_layout(if own.is_some() { layout & !0xFF | OWN } else { layout });
+    crate::screen::set_moving(s.moving.is_some());
+    crate::screen::set_gauge_look(word(LOOK).load(Ordering::Acquire));
     crate::screen::set_minimap(word(MINIMAP).load(Ordering::Relaxed), crate::port_map::now());
     crate::screen::set_gauge_day(word(CLOCK).load(Ordering::Acquire).checked_sub(1).is_some_and(|m| MAP_DAY.contains(&m)));
 
@@ -692,7 +793,7 @@ pub fn poll() {
         }
         // Up, Down, Page Up and Page Down repeat while held.
         match s.repeat {
-            Some((vk, at)) if held.contains(&vk) => {
+            Some((vk, at)) if held.contains(&vk) && s.moving.is_none() && s.binding.is_none() => {
                 if now >= at {
                     push(INPUT_KEY << 16 | u32::from(vk));
                     s.repeat = Some((vk, now + REPEAT_NEXT));
@@ -733,12 +834,17 @@ pub fn poll() {
         s.pending.pop_front();
     }
     if let Some(found) = s.beside.look(now) {
-        word(BESIDE).store(u32::from(found.x3gps) | u32::from(found.arrows) << 1, Ordering::Relaxed);
+        word(BESIDE).store(u32::from(found.x3gps) | u32::from(found.arrows) << 1 | u32::from(found.mission) << 2, Ordering::Relaxed);
         if found != s.found {
             s.found = found;
             crate::log!(
                 "host: x3GPS {}",
-                if !found.x3gps { "is gone" } else if found.arrows { "is here: its arrows show the way to your own mark, DriveHUD's none there" } else { "is here, its own arrows off" }
+                match found {
+                    _ if !found.x3gps => "is gone",
+                    _ if found.mission => "is here: its arrows show the way to your own mark and on missions, DriveHUD's none there",
+                    _ if found.arrows => "is here: its arrows show the way to your own mark, DriveHUD's none there",
+                    _ => "is here, its own arrows off",
+                }
             );
         }
     }
@@ -800,9 +906,17 @@ fn speedometer(s: &mut State, now: Instant) {
     } else {
         Held::Nothing
     };
-    let in_menu = !crate::screen::gauge_makes_way(held) && held != Held::Nothing;
+    let moving = s.moving.is_some();
+    let in_menu = !crate::screen::gauge_makes_way(held) && held != Held::Nothing && !moving;
     let fresh = s.speed_at.is_some_and(|t| now.duration_since(t) < SPEED_STALE);
-    let shown = if fresh && !in_menu { s.speed_read.clone() } else { None };
+    let mut shown = if fresh && !in_menu { s.speed_read.clone() } else { None };
+    if moving && shown.is_none() {
+        // On foot, or hidden by a choice of the menu's: one to move.
+        shown = Some(sample(s));
+    }
+    if let Some(g) = shown.as_mut() {
+        g.left = crate::screen::on_the_left();
+    }
     if shown != s.speed_shown {
         match &shown {
             Some(g) => crate::screen::show_gauge(g.clone()),
@@ -858,7 +972,7 @@ fn key_hints(kind: u32, own: &[crate::draw::gauge::Hint], keys: &[(u8, String)],
         if !fits(icon) {
             continue;
         }
-        // Evail's Vehicle page, or the speedometer's only page.
+        // On Evail's Vehicle page, or by its name alone (`kept`).
         let path = format!("Vehicle{SEP}{row}");
         if let Some((vk, _)) = keys.iter().find(|(_, p)| *p == path || p == row) {
             out.push(crate::draw::gauge::Hint {
@@ -876,6 +990,11 @@ fn key_hints(kind: u32, own: &[crate::draw::gauge::Hint], keys: &[(u8, String)],
 fn degrees(word: u32) -> Option<i16> {
     let v = word as i32;
     (v != i32::MIN).then(|| (v as f32 / 100.0).round().clamp(-360.0, 360.0) as i16)
+}
+
+/// The power off the page in percent.
+fn power_of(word: u32) -> Option<i8> {
+    (900..=1100).contains(&word).then(|| (word as i32 - 1000) as i8)
 }
 
 /// Whether a blinking lamp is lit now.
@@ -900,7 +1019,12 @@ fn read_gauge() -> crate::draw::gauge::Gauge {
     let gear = r(SPEED_GEAR) as i32;
     let (rpm, redline) = (r(SPEED_RPM), r(SPEED_REDLINE));
     let (style, functions) = ((r(LAYOUT) >> 16) & 0xFF, r(SPEED_FUNCS));
-    let meters = if style == crate::draw::gauge::DASHBOARD { r(METERS) } else { 0 };
+    // What the style does not show must not have it drawn anew: Standard has no nitrous, Minimal no meters.
+    let meters = match style {
+        crate::draw::gauge::MINIMAL => 0,
+        crate::draw::gauge::DASHBOARD | crate::draw::gauge::WINDSHIELD => r(METERS),
+        _ => r(METERS) & 0x0200_FFFF,
+    };
     let meter = |n: u32| ((meters >> (8 * n)) as u8).checked_sub(1);
     crate::draw::gauge::Gauge {
         kind,
@@ -918,18 +1042,41 @@ fn read_gauge() -> crate::draw::gauge::Gauge {
         keys: Vec::new(),
         // The layout word's third byte (zrox `speedo::style`); 0 from a trainer without styles.
         style,
-        // Only the styles' lamps and horizon show these: the standard gauge is not drawn anew for them.
-        functions: if style == 0 { 0 } else { functions },
+        // The standard gauge is not drawn anew for what it does not show: most lamps, and the horizon.
+        functions: if style == 0 { functions & AMISS } else { functions },
         pitch: if style == 0 { None } else { degrees(r(ATT_PITCH)) },
-        roll: if style == 0 { None } else { degrees(r(ATT_ROLL)) },
-        blink: style != 0 && functions & HAZARD != 0 && blink_lit(),
+        roll: if style == 0 && kind != crate::draw::gauge::MOTORCYCLE { None } else { degrees(r(ATT_ROLL)) },
+        blink: style != 0 && functions & BLINKING != 0 && blink_lit(),
         fuel: meter(0),
         engine: meter(1),
         nitrous: meter(2),
         boosting: meters >> 24 & 1 != 0,
+        electric: meters >> 25 & 1 != 0,
+        power: if style == crate::draw::gauge::MINIMAL { None } else { power_of(r(POWER)) },
         route: (word(NAV_SHOW).load(Ordering::Acquire) == 1).then(read_route),
-        // The layout word's place (zrox `speedo::LOWER_LEFT`).
-        left: matches!(r(LAYOUT) & 0xFF, 3 | 4),
+        left: false,
+    }
+}
+
+/// A gauge to move where none shows: a car's, in the style and the unit picked.
+fn sample(s: &State) -> crate::draw::gauge::Gauge {
+    use crate::draw::gauge::{Gauge, ENGINE_ON, MINIMAL, MPH};
+    let style = word(LAYOUT).load(Ordering::Relaxed) >> 16 & 0xFF;
+    let mph = s.view.rows.iter().any(|(_, label, detail)| label == "Units" && detail == "mph");
+    let meters = (style != MINIMAL).then_some(100);
+    Gauge {
+        kind: 2,
+        kmh: 88,
+        top_kmh: 280,
+        gear: Some(3),
+        rpm: Some(4200),
+        redline: 7500,
+        flags: ENGINE_ON | if mph { MPH } else { 0 },
+        name: "DriveHUD".into(),
+        style,
+        fuel: meters,
+        engine: meters,
+        ..Gauge::default()
     }
 }
 
@@ -951,14 +1098,16 @@ fn read_route() -> crate::draw::gauge::route::Directions {
 /// leaves free; one with keys is told which of them the game also has (in the menu, when it
 /// first opens).
 fn first_look(s: &mut State) {
+    for (_, path) in &mut s.keys {
+        *path = kept(path, speedometer_menu());
+    }
     let Some(file) = KEYS_FILE.get() else { return };
     if !file.exists() {
         let mut keys = Vec::new();
         for (i, (row, _, _)) in FUNCTION_ROWS.iter().enumerate() {
             let vk = b'1' + i as u8;
             if crate::bindings::now().game_controls(vk).is_empty() {
-                // Evail's vehicle rows are on its Vehicle page; the speedometer's on its only page.
-                keys.push((vk, if speedometer_menu() { (*row).to_owned() } else { format!("Vehicle{SEP}{row}") }));
+                keys.push((vk, kept(&format!("Vehicle{SEP}{row}"), speedometer_menu())));
             }
         }
         s.keys = keys;
@@ -967,7 +1116,7 @@ fn first_look(s: &mut State) {
             let names: Vec<String> = s.keys.iter().map(|(vk, _)| key_name(*vk)).collect();
             if !names.is_empty() {
                 s.start_note = Some(if speedometer_menu() {
-                    format!("The vehicle functions got keys {}. Tab on a row changes its key.", names.join(" "))
+                    format!("The vehicle functions got keys {}. Change them on the Vehicle page.", names.join(" "))
                 } else {
                     format!("Vehicle rows got keys {} - Tab on a row changes its key", names.join(" "))
                 });
@@ -991,8 +1140,54 @@ fn first_look(s: &mut State) {
     }
 }
 
+/// The row that has the player move the gauge: the host does, and gives the mod the place.
+const MOVE_ROW: &str = "Move";
+
+fn is_move_row(label: &str) -> bool {
+    label == MOVE_ROW && speedometer_menu()
+}
+
+fn on_move_row(s: &State) -> bool {
+    s.view.highlighted.and_then(|h| s.view.rows.get(h)).is_some_and(|(_, label, _)| is_move_row(label))
+}
+
+/// One poll with the gauge being moved.
+fn move_gauge(s: &mut State, way: [f32; 2], now: Instant) {
+    let Some(m) = s.moving.as_mut() else { return };
+    if m.at.is_none() {
+        // Drawn by now, in its own size?
+        m.at = crate::screen::place_now();
+    }
+    if let (Some(by), Some(at)) = (m.step(way, now), m.at) {
+        m.at = Some(crate::screen::place_moved(at, by));
+        m.moved = true;
+    }
+}
+
+/// The gauge stays where the player has moved it: the mod keeps that place from now on.
+fn put_gauge(s: &mut State, now: Instant) {
+    let Some(at) = s.moving.take().filter(|m| m.moved).and_then(|m| m.at) else { return };
+    let place = crate::screen::place_word(at);
+    word(PLACED).store(place, Ordering::Release);
+    s.placed = Some((place, now + PLACED_WITHIN));
+    // To the mod's Move row, so that the Position row beside it says where the gauge is now. An arrow on its way as
+    // Move was picked may have taken the menu to the next row: Enter would change that one.
+    if on_move_row(s) {
+        push(INPUT_KEY << 16 | u32::from(ENTER));
+    }
+    crate::log!("host: the speedometer is moved to {:.1} % from the left, {:.1} % from the top", at.0 * 100.0, at.1 * 100.0);
+}
+
 /// A key pressed with the menu open.
 fn menu_key(s: &mut State, vk: u8, shift: bool, now: Instant) {
+    if s.moving.is_some() {
+        match vk {
+            ENTER | 0x65 => put_gauge(s, now),
+            ESC | BACKSPACE | 0x60 => s.moving = None,
+            _ => {}
+        }
+        return;
+    }
     if let Some((path, label)) = s.binding.clone() {
         // Asking for a key: this one, or Escape to give up, or Backspace / Delete to take the
         // row's key away.
@@ -1068,11 +1263,17 @@ fn menu_key(s: &mut State, vk: u8, shift: bool, now: Instant) {
         s.note = None;
         return;
     }
+    if matches!(vk, TAB | ENTER | 0x65) && row.as_ref().is_some_and(|(_, (_, label, _))| is_move_row(label)) {
+        // An arrow still held from the way here is the gauge's now, not the menu's.
+        (s.moving, s.repeat) = (Some(Moving::default()), None);
+        s.note = None;
+        return;
+    }
     if vk == TAB {
         match row {
             Some((h, (kind, label, _))) if kind != ListKind::Submenu => {
                 if let Some(path) = s.view.path(h) {
-                    s.binding = Some((path, label));
+                    s.binding = Some((kept(&path, speedometer_menu()), label));
                     s.confirm = None;
                     s.note = None;
                 }
@@ -1123,26 +1324,57 @@ fn speedometer_menu() -> bool {
 /// The keys at the bottom of the speedometer's menu, as keycaps and what each does.
 fn menu_keys(s: &State) -> Vec<(String, String)> {
     let pair = |k: &str, what: &str| (k.to_owned(), what.to_owned());
+    if s.moving.is_some() {
+        return if s.pad_used {
+            vec![pair("D-pad", "move"), pair("A", "keep"), pair("B", "cancel")]
+        } else {
+            vec![pair("Arrows", "move"), pair("Enter", "keep"), pair("Esc", "cancel")]
+        };
+    }
     match (&s.binding, s.confirm) {
         (Some(_), Some(vk)) => vec![pair(&key_name(vk), "use it anyway"), pair("Esc", "cancel")],
         (Some((path, _)), None) if path == MENU_KEY_PATH => vec![pair("Esc", "cancel"), pair("Bksp", &format!("back to {}", key_name(F3)))],
         (Some(_), None) => vec![pair("Esc", "cancel"), pair("Bksp", "remove key")],
         // Worked from a pad (2026-12-15): its buttons; a key is set from the keyboard.
-        (None, _) if s.pad_used => vec![pair("A", "select"), pair("B", "close")],
-        (None, _) => vec![pair("Enter", "select"), pair("Tab", "set key"), pair(&key_name(menu_vk()), "close")],
+        (None, _) => {
+            // A row that opens a page has no key; from a page the way back shows, and the menu's key closes all.
+            let opens = s.view.highlighted.and_then(|h| s.view.rows.get(h)).is_some_and(|(kind, _, _)| *kind == ListKind::Submenu);
+            let (select, under) = (if opens { "open" } else { "select" }, !s.view.prefix.is_empty());
+            if s.pad_used {
+                return vec![pair("A", select), pair("B", if under { "back" } else { "close" })];
+            }
+            let mut keys = vec![pair("Enter", select)];
+            let moves = on_move_row(s);
+            if !opens && !moves {
+                keys.push(pair("Tab", "set key"));
+            }
+            keys.push(if under { pair("Esc", "back") } else { pair(&key_name(menu_vk()), "close") });
+            keys
+        }
     }
 }
 
 /// What the side shows for the menu as it stands.
 fn list_menu(s: &State) -> ListMenu {
     let v = &s.view;
+    if s.moving.is_some() {
+        return ListMenu {
+            brand: "EVAIL".into(),
+            title: MOVE_ROW.into(),
+            description: "Put the speedometer where you like.".into(),
+            note: if crate::screen::fades_there() { "The game shows something here, so the speedometer fades.".into() } else { String::new() },
+            keys: menu_keys(s),
+            small: true,
+            ..ListMenu::default()
+        };
+    }
     let first = v.highlighted.map_or(0, |h| v.position.saturating_sub(1 + h));
     let rows = v
         .rows
         .iter()
         .enumerate()
         .map(|(i, (kind, label, detail))| {
-            let path = v.path(i).unwrap_or_default();
+            let path = kept(&v.path(i).unwrap_or_default(), speedometer_menu());
             let key = if *kind == ListKind::Submenu {
                 String::new()
             } else if is_menu_key_row(label) {
@@ -1174,6 +1406,7 @@ fn list_menu(s: &State) -> ListMenu {
         description: v.description.clone(),
         note,
         keys: menu_keys(s),
+        small: false,
     }
 }
 
@@ -1194,13 +1427,16 @@ pub fn demo() -> bool {
     word(VERSION).store(2, Ordering::Release);
     word(0).store(MAGIC, Ordering::Release);
     word(MENU_LOOK).store(1, Ordering::Release);
-    let style = std::env::var("DRIVEHUD_DEMO_STYLE").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    word(LAYOUT).store(style << 16, Ordering::Release);
-    word(CLOCK).store(12 * 60 + 1, Ordering::Release);
+    let asked = |name: &str, else_: u32| std::env::var(name).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(else_);
+    let layout = asked("DRIVEHUD_DEMO_STYLE", 0) << 16 | asked("DRIVEHUD_DEMO_SIZE", 100) << 8 | asked("DRIVEHUD_DEMO_PLACE", 0);
+    word(LAYOUT).store(layout, Ordering::Release);
+    // How much of the glass is left out, and how much goes at a standstill, in percent.
+    word(LOOK).store(asked("DRIVEHUD_DEMO_CLEAR", 0) | asked("DRIVEHUD_DEMO_PARKED", 0) << 8, Ordering::Release);
+    word(CLOCK).store(asked("DRIVEHUD_DEMO_HOUR", 12) * 60 + 1, Ordering::Release);
     std::thread::spawn(move || {
         let from = Instant::now();
         let mut beat = 0u32;
-        let mut open = false;
+        let mut open = asked("DRIVEHUD_DEMO_MENU", 0) == 1;
         let mut row = 0usize;
         let mut on = [false, true, false];
         let rows = ["Hazard lights", "Engine", "Hide in first person"];
@@ -1256,7 +1492,8 @@ pub fn demo() -> bool {
             word(SPEED_GEAR).store((kmh / 45.0) as u32 + 1, Ordering::Relaxed);
             word(SPEED_RPM).store(rpm as u32, Ordering::Relaxed);
             word(SPEED_REDLINE).store(6400, Ordering::Relaxed);
-            word(SPEED_FLAGS).store(crate::draw::gauge::ENGINE_ON | crate::draw::gauge::KEY_HINTS, Ordering::Relaxed);
+            let parked = if kmh < 15.0 { crate::draw::gauge::PARKED } else { 0 };
+            word(SPEED_FLAGS).store(crate::draw::gauge::ENGINE_ON | crate::draw::gauge::KEY_HINTS | parked, Ordering::Relaxed);
             word(SPEED_FUNCS).store(u32::from(on[0]) * HAZARD | u32::from(on[1]) * 64, Ordering::Relaxed);
             let name = b"Demo GT\0\0";
             for i in 0..2 {
@@ -1285,8 +1522,133 @@ mod tests {
         assert_eq!(v.rows.len(), 3);
         assert_eq!(v.rows[1].0, ListKind::Toggle(true));
         assert_eq!(v.path(0).unwrap(), "Main\u{1f}Player\u{1f}Heal");
+        assert_eq!(kept(&v.path(0).unwrap(), false), "Main\u{1f}Player\u{1f}Heal");
+        assert_eq!((kept(&v.path(0).unwrap(), true), kept("Heal", true)), ("Heal".to_owned(), "Heal".to_owned()), "with or without its page");
         assert!(!parse_view("O\t0\n").open);
         assert_eq!(parse_view("H\t-1\n").highlighted, None);
+    }
+
+    /// The keys at the bottom follow the row and the page: open, select, back or close.
+    #[test]
+    fn the_menus_own_keys_follow_the_page() {
+        let said = |text: &str, pad_used: bool| {
+            let s = State { view: parse_view(text), pad_used, ..State::default() };
+            menu_keys(&s).into_iter().map(|(k, what)| format!("{k} {what}")).collect::<Vec<_>>().join(", ")
+        };
+        let (first, page) = ("O\t1\nH\t1\nR\tt1\tSpeedometer\t\nR\ts\tLook\t\n", "O\t1\nH\t0\nQ\tVehicle\nR\ta\tTrunk\t\n");
+        let close = key_name(menu_vk());
+        assert_eq!(said(first, false), format!("Enter open, {close} close"));
+        assert_eq!(said(&first.replace("H\t1", "H\t0"), false), format!("Enter select, Tab set key, {close} close"));
+        assert_eq!(said(page, false), "Enter select, Tab set key, Esc back");
+        assert_eq!((said(first, true), said(page, true)), ("A open, B close".to_owned(), "A select, B back".to_owned()));
+    }
+
+    #[test]
+    fn the_row_that_moves_has_no_key_and_says_how() {
+        let menu = |s: &State| menu_keys(s).into_iter().map(|(k, what)| format!("{k} {what}")).collect::<Vec<_>>().join(", ");
+        let mut s = State { moving: Some(Moving::default()), ..State::default() };
+        assert_eq!(menu(&s), "Arrows move, Enter keep, Esc cancel");
+        s.pad_used = true;
+        assert_eq!(menu(&s), "D-pad move, A keep, B cancel");
+        let shown = list_menu(&s);
+        assert!(shown.small && shown.rows.is_empty() && shown.title == "Move" && shown.note.is_empty());
+    }
+
+    #[test]
+    fn the_arrows_the_d_pad_and_the_stick_point_the_same_way() {
+        for (keys, pad, stick, way) in [
+            (vec![0x25u8], 0, [0.0, 0.0], [-1.0, 0.0]),
+            (vec![0x27, 0x26], 0, [0.0, 0.0], [1.0, -1.0]),
+            (vec![0x66, 0x62], 0, [0.0, 0.0], [1.0, 1.0]),
+            (vec![], DPAD_LEFT | DOWN, [0.0, 0.0], [-1.0, 1.0]),
+            (vec![], DPAD_RIGHT, [0.0, 0.0], [1.0, 0.0]),
+            // The stick's up is up; near its middle it is let go.
+            (vec![], 0, [0.6, 0.9], [0.6, -0.9]),
+            (vec![], 0, [0.2, -0.29], [0.0, 0.0]),
+            // Both ways at once is neither, two of one kind no more than one.
+            (vec![0x25, 0x27], 0, [0.0, 0.0], [0.0, 0.0]),
+            (vec![0x27], DPAD_RIGHT, [1.0, 0.0], [1.0, 0.0]),
+            (vec![b'A', b'D'], A | B, [0.0, 0.0], [0.0, 0.0]),
+        ] {
+            assert_eq!(direction(&keys, pad, stick), way, "{keys:?} {pad:#x} {stick:?}");
+        }
+    }
+
+    /// A tap is one small step; held it waits, goes on, and gets to a fair speed whatever the polls' pace.
+    #[test]
+    fn a_tap_is_a_step_and_holding_goes_far() {
+        for pace in [4u64, 8, 16, 33] {
+            let (mut m, from) = (Moving::default(), Instant::now());
+            let mut at = 0u64;
+            let mut go = |m: &mut Moving, way: [f32; 2], ms: u64| {
+                let (mut x, until) = (0.0, at + ms);
+                while at < until {
+                    x += m.step(way, from + Duration::from_millis(at)).map_or(0.0, |by| by.0);
+                    at += pace;
+                }
+                x
+            };
+            assert_eq!(go(&mut m, [0.0; 2], 100), 0.0);
+            assert_eq!(go(&mut m, [1.0, 0.0], 100), MOVE_STEP, "one step at once");
+            assert_eq!(go(&mut m, [0.0; 2], 100), 0.0);
+            assert_eq!(go(&mut m, [-1.0, 0.0], 100), -MOVE_STEP, "and each time anew");
+            assert_eq!(go(&mut m, [0.0; 2], 50), 0.0);
+            let far = go(&mut m, [1.0, 0.0], 2500);
+            assert!((1.4..1.7).contains(&far), "the height one and a half times in 2.5 s: {far} at {pace} ms");
+        }
+        // The computer stood still for a while: no leap.
+        let (mut m, from) = (Moving::default(), Instant::now());
+        m.step([0.0, 1.0], from);
+        assert!(m.step([0.0, 1.0], from + Duration::from_secs(9)).is_some_and(|by| by.0 == 0.0 && by.1 <= 0.05));
+    }
+
+    /// The whole way with the page: the row starts it, the arrows move the gauge, Enter gives the mod the place, and
+    /// the gauge stays there until the mod says so too. Escape leaves everything as it was.
+    #[test]
+    fn enter_keeps_the_place_and_escape_does_not() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _one = ONE_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: a fresh reservation at a fixed address.
+        let made = unsafe { VirtualAlloc(PAGE as *const std::ffi::c_void, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(made, PAGE);
+        word(MENU_LOOK).store(1, Ordering::Release);
+        word(LAYOUT).store(100 << 8, Ordering::Release);
+        let now = Instant::now();
+        let mut s = State { view: parse_view("O	1
+H	0
+Q	Look
+R	a	Move	
+R	a	Units	mph
+"), ..State::default() };
+        assert_eq!(menu_keys(&s).into_iter().map(|k| k.0).collect::<Vec<_>>(), ["Enter", "Esc"], "no key for it");
+        assert!(sample(&s).flags & crate::draw::gauge::MPH != 0);
+        let ring = || (word(RING_HEAD).load(Ordering::Relaxed), word(PLACED).load(Ordering::Relaxed));
+        for (begins, ends) in [(ENTER, ESC), (TAB, ESC), (ENTER, ENTER)] {
+            menu_key(&mut s, begins, false, now);
+            assert!(s.moving.is_some());
+            menu_key(&mut s, ends, false, now);
+            assert!(s.moving.is_none() && s.placed.is_none() && ring() == (0, 0), "not moved: nothing kept");
+        }
+        // The arrow held down to the row does not go on through the menu while the gauge moves.
+        s.repeat = Some((0x28, now));
+        menu_key(&mut s, ENTER, false, now);
+        assert!(s.repeat.is_none());
+        menu_key(&mut s, ESC, false, now);
+        // Moved, and given up.
+        menu_key(&mut s, ENTER, false, now);
+        s.moving = Some(Moving { at: Some((0.25, 0.5)), moved: true, ..Moving::default() });
+        menu_key(&mut s, 0x25, false, now);
+        assert!(s.moving.is_some() && ring() == (0, 0), "the arrows are not the menu's now");
+        menu_key(&mut s, ESC, false, now);
+        assert!(s.moving.is_none() && s.placed.is_none() && ring() == (0, 0));
+        // Moved, and kept.
+        s.moving = Some(Moving { at: Some((0.25, 0.5)), moved: true, ..Moving::default() });
+        menu_key(&mut s, ENTER, false, now);
+        let place = crate::screen::place_word((0.25, 0.5));
+        assert_eq!((ring(), s.placed.map(|p| p.0)), ((1, place), Some(place)));
+        assert_eq!(word(RING).load(Ordering::Relaxed), u32::from(ENTER), "to the Move row");
+        // SAFETY: made above, and nothing else has it.
+        assert!(unsafe { VirtualFree(PAGE as *mut std::ffi::c_void, 0, MEM_RELEASE) } != 0);
     }
 
     #[test]

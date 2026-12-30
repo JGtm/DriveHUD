@@ -34,6 +34,9 @@ pub const HOOK_EXPORT: &str = "zrox_input_hook";
 pub const ACTION_EXPORT: &str = "zrox_queue_action";
 /// The export a host calls to keep a copy of the mod's store (`zrox::storage::host_store`).
 pub const STORE_EXPORT: &str = "zrox_host_store";
+/// The export a host calls to have the mod work in the game's own jobs for its movies
+/// (`zrox::scaleform::movie_job`).
+pub const MOVIE_JOB_EXPORT: &str = "zrox_movie_job";
 /// Export name of the function a hot-reload host calls before it replaces a running copy of a
 /// mod with a rebuilt one (optional: mods built before it existed lack it, and are just stopped).
 /// `extern "C" fn() -> i32`, see `zrox::__private::unload` for the result codes.

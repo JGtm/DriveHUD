@@ -11,7 +11,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::mem::{self, Header, Mem};
+use super::mem::{self, Header, Mem, Source};
 
 /// How the image was told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,39 @@ fn executable(base: usize) -> Option<Header> {
     let h = mem::header(&Mem(base))?;
     let code = h.code?;
     mem::executable_image(base + code as usize).then_some(h)
+}
+
+/// Whether the module at `base` is the game itself.
+pub fn is_the_game(base: usize) -> bool {
+    executable(base).is_some_and(|h| h.pdb.as_deref().is_some_and(mem::is_game_pdb))
+}
+
+/// The name the port gives the game's image: `suspect` of `suspect-image-<hash>.dll`.
+pub fn image_name() -> Option<String> {
+    modules().into_iter().find_map(|(_, file)| before_image(&file))
+}
+
+fn before_image(file: &str) -> Option<String> {
+    let file = file.to_ascii_lowercase();
+    let (name, hash) = file.strip_suffix(".dll")?.split_once("-image-")?;
+    (!name.is_empty() && hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| name.to_owned())
+}
+
+/// The parts of the module at `base` that hold its constants: neither code nor written to.
+pub fn constants(base: usize) -> Vec<&'static [u8]> {
+    const CODE_OR_WRITTEN: u32 = 0x2000_0000 | 0x8000_0000;
+    let m = Mem(base);
+    let sections = || -> Option<Vec<&'static [u8]>> {
+        let nt = m.u32(0x3C)? as usize;
+        let (count, optional) = (m.u16(nt + 6)? as usize, m.u16(nt + 20)? as usize);
+        let of = |i: usize| {
+            let at = nt + 24 + optional + 40 * i;
+            let (size, rva, what) = (m.u32(at + 8)? as usize, m.u32(at + 12)? as usize, m.u32(at + 36)?);
+            if what & CODE_OR_WRITTEN != 0 { None } else { mem::bytes(base + rva, size) }
+        };
+        Some((0..count.min(96)).filter_map(of).collect())
+    };
+    sections().unwrap_or_default()
 }
 
 /// What one look found.
@@ -133,6 +166,15 @@ mod tests {
         assert!(mods.len() >= 2, "{mods:?}");
         assert!(mods.iter().any(|(_, n)| n.eq_ignore_ascii_case("kernel32.dll")));
         assert_eq!(look(), Look::Nothing);
+        assert_eq!(image_name(), None);
+        assert_eq!(before_image("suspect-image-0123456789abcdef.dll").as_deref(), Some("suspect"));
+        assert_eq!(before_image("Larp-Image-0123456789ABCDEF.dll").as_deref(), Some("larp"));
+        assert!(["my-image-viewer.dll", "-image-0123456789abcdef.dll", "larp-image-0123456789abcdef.exe"].into_iter().all(|f| before_image(f).is_none()));
+        // This program's own constants: this sentence is one of them.
+        let exe = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+        let said = b"a sentence that stands in this program";
+        assert!(constants(exe).iter().any(|part| part.windows(said.len()).any(|w| w == said)));
+        assert!(!is_the_game(exe));
     }
 
     fn built_as(pdb: &str) -> Header {

@@ -21,6 +21,9 @@ pub struct Beside {
     ini: Option<PathBuf>,
     written: Option<SystemTime>,
     arrows: bool,
+    mission: bool,
+    /// Its DLL knows arrows on a mission's route (from its v0.3.3).
+    knows_missions: bool,
 }
 
 /// What [`Beside::look`] saw.
@@ -29,6 +32,8 @@ pub struct Found {
     pub x3gps: bool,
     /// It lays arrows on the road.
     pub arrows: bool,
+    /// On a mission's route too, while the player has no mark of their own.
+    pub mission: bool,
 }
 
 impl Beside {
@@ -45,30 +50,45 @@ impl Beside {
             return Some(Found::default());
         }
         if self.ini.is_none() {
-            self.ini = path_of(module).map(|p| p.with_file_name("x3gps.ini"));
+            let dll = path_of(module);
+            self.knows_missions = dll.as_ref().and_then(|p| std::fs::read(p).ok()).is_some_and(|b| names_missions(&b));
+            self.ini = dll.map(|p| p.with_file_name("x3gps.ini"));
             self.written = None;
             self.arrows = true;
+            self.mission = self.knows_missions;
         }
         if let Some(ini) = &self.ini {
             let written = std::fs::metadata(ini).and_then(|m| m.modified()).ok();
             if written != self.written {
                 self.written = written;
-                self.arrows = arrows(&std::fs::read(ini).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default());
+                let ini = std::fs::read(ini).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                self.arrows = is_on(&ini, "arrows");
+                self.mission = self.arrows && self.knows_missions && is_on(&ini, MISSION);
             }
         }
-        Some(Found { x3gps: true, arrows: self.arrows })
+        Some(Found { x3gps: true, arrows: self.arrows, mission: self.mission })
     }
 }
 
-/// Whether x3GPS's settings lay arrows on the road: `arrows` in `[x3gps]`, on when it is not there.
-fn arrows(ini: &str) -> bool {
+/// x3GPS's setting for arrows on a mission's route (its v0.3.3, 2026-12-24).
+const MISSION: &str = "arrows_mission";
+
+/// Whether an x3GPS DLL has that setting: its name stands in the file, in Windows' two-byte letters. An older one
+/// lays none there, and its settings can't say so.
+fn names_missions(dll: &[u8]) -> bool {
+    let name: Vec<u8> = MISSION.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    dll.windows(name.len()).any(|w| w == name)
+}
+
+/// Whether `setting` in x3GPS's settings is on, as it is when it is not there: `[x3gps]`'s, not another section's.
+fn is_on(ini: &str, setting: &str) -> bool {
     let mut inside = false;
     for line in ini.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.split(']').next()) {
             inside = name.trim().eq_ignore_ascii_case("x3gps");
         } else if inside
             && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("arrows")
+            && key.trim().eq_ignore_ascii_case(setting)
         {
             // As Windows reads a number there: the digits it begins with, else 0.
             let digits: String = value.trim().chars().take_while(char::is_ascii_digit).collect();
@@ -131,7 +151,7 @@ fn foreign(play: &Path, windows: &str, paths: impl Iterator<Item = PathBuf>) -> 
 /// Says in the log what other programs have in the process, when it is not what was said last.
 pub fn say_foreign() {
     static SAID: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
-    let names = foreign(&crate::host::play_folder().unwrap_or_default(), &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()), modules().into_iter());
+    let names = foreign(&crate::port::play_folder().unwrap_or_default(), &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()), modules().into_iter());
     let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if said.as_ref() != Some(&names) {
         crate::log!("beside: other programs' DLLs: {}", if names.is_empty() { "none".into() } else { names.join(", ") });
@@ -161,7 +181,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arrows_on_missions_are_known_from_the_dll_and_its_settings() {
+        let wide = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        // At an odd place too: nothing says the name begins at an even one.
+        assert!(names_missions(&[&[7][..], &wide("arrows"), &wide("arrows_mission")].concat()));
+        assert!(!names_missions(&[wide("arrows"), wide("arrows_mission_colour")].concat()), "a longer name is another setting's");
+        assert!(!names_missions(b"arrows_mission\0"), "and so is a one-byte text");
+        assert!(!names_missions(&[]));
+        assert!(is_on("[x3gps]\narrows = 1\narrows_mission_colour = 0\n", MISSION), "on when nothing says otherwise");
+        assert!(!is_on("[x3gps]\narrows = 1\narrows_mission = 0\n", MISSION));
+    }
+
+    #[test]
     fn x3gps_settings_are_read_as_it_reads_them() {
+        let arrows = |ini: &str| is_on(ini, "arrows");
         assert!(arrows(""), "on when nothing says otherwise");
         assert!(arrows("[x3gps]\nopen_key = 36\n"));
         assert!(!arrows("; arrows = 1\n[x3gps]\r\narrows_colour = 7\r\narrows = 0\r\narrows_pulse = 1\r\n"));

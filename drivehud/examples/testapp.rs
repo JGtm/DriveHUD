@@ -6,6 +6,7 @@
 //!
 //! `cargo run --release --example testapp -- <drivehud.dll> <out folder> [format] [seconds] [keys]`
 //! format: 8 (R8G8B8A8), 10 (R10G10B10A2), 10hdr (with the HDR10 colour space), 16 (RGBA16F).
+//! `TESTAPP_SCENE=<file>`: raw RGBA rows of the window's size in place of the stripes, and no white box (format 8).
 //! `TESTAPP_SIZE=3840x2160` and `TESTAPP_ADAPTER=warp` (or a part of a card's name) in the environment change those.
 
 use std::ffi::c_void;
@@ -220,7 +221,10 @@ fn main() {
     unsafe {
         let class = w!("DriveHUDTest");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc_), lpszClassName: class, ..Default::default() });
-        let mut rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        // `TESTAPP_WINDOW`: the window of another size than the picture.
+        let window = std::env::var("TESTAPP_WINDOW").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+        let (ww, wh): (i32, i32) = window.unwrap_or((w as i32, h as i32));
+        let mut rect = RECT { left: 0, top: 0, right: ww, bottom: wh };
         let _ = AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -299,9 +303,11 @@ fn main() {
         let mut p = std::ptr::null_mut();
         upload.Map(0, None, Some(&mut p)).unwrap();
         let pitch = layout.Footprint.RowPitch as usize;
+        let given = std::env::var_os("TESTAPP_SCENE").map(|f| std::fs::read(f).expect("the scene"));
         for y in 0..h {
             for x in 0..w {
-                let px = scene_pixel(format, x, y, w, h);
+                let at = 4 * (y as usize * w as usize + x as usize);
+                let px = given.as_ref().map_or_else(|| scene_pixel(format, x, y, w, h), |s| s[at..at + 4].to_vec());
                 std::ptr::copy_nonoverlapping(px.as_ptr(), (p as *mut u8).add(y as usize * pitch + x as usize * px.len()), px.len());
             }
         }
@@ -390,8 +396,10 @@ fn main() {
             let dark = [0.05f32, 0.05, 0.05, 1.0];
             let bx = w as i32 - 300;
             let by = h as i32 - 200;
+            if std::env::var_os("TESTAPP_SCENE").is_none() {
             list.ClearRenderTargetView(rtv, &white, Some(&[RECT { left: bx, top: by, right: bx + 160, bottom: by + 36 }]));
             list.ClearRenderTargetView(rtv, &dark, Some(&[RECT { left: bx + 6, top: by + 6, right: bx + 30, bottom: by + 30 }]));
+            }
             list.ResourceBarrier(&[barrier(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

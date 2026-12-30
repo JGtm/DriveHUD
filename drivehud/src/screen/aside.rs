@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::draw::gauge::Rgba;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -66,6 +68,9 @@ const RAISED: f32 = 0.086;
 const TALKS: f32 = 0.18;
 /// What reaches further up than this over the gauge's place there covers it.
 const COVERS: f32 = 0.2;
+/// What lies further than this from what the gauge draws is not over it, in parts of the output's height
+/// ([`only_over`]).
+const BESIDE_IT: f32 = 8.0 / 1440.0;
 /// How long the fade takes, and the way back, in seconds.
 const OUT_TAKES: f32 = 0.3;
 const IN_TAKES: f32 = 0.45;
@@ -689,6 +694,40 @@ fn mark(moved: f32) -> u8 {
     }
 }
 
+/// Takes what does not touch the gauge out of a look's mask. The dashboard with its key panel leaves a corner of
+/// its picture empty: a card of the port's lay there ("Graphics card at its limit"), beside all that the gauge
+/// draws, and the gauge faded for it (2026-12-30). `near` texels beside what a row draws still count as over it.
+fn only_over(mask: &mut [u8], [w, h]: [u32; 2], stride: usize, near: usize, gauge: &Rgba) {
+    let (w, h) = (w as usize, h as usize);
+    let (gw, gh) = (gauge.width as usize, gauge.height as usize);
+    if w == 0 || h == 0 || gw == 0 || gauge.pixels.len() < gw * gh {
+        return;
+    }
+    // As drawn: the picture itself, or the glass it lies on; not the soft end of a shadow.
+    let draws = |i: usize| gauge.pixels[i][3] > 16 || gauge.glass.get(i).is_some_and(|g| g[0] > 16);
+    for (y, row) in mask.chunks_exact_mut(w).take(h).enumerate().step_by(stride.max(1)) {
+        // The rows near it too: a card's edge may lie between the key panel and the dials.
+        let (from, to) = (y.saturating_sub(near) * gh / h, ((y + near) * gh / h).min(gh.saturating_sub(1)));
+        let (mut first, mut last) = (gw, 0);
+        for r in (from..=to).step_by(stride.max(1)) {
+            let r = r * gw;
+            if let Some(x) = (0..first).find(|&x| draws(r + x)) {
+                first = x;
+            }
+            if let Some(x) = (last..gw).rev().find(|&x| draws(r + x)) {
+                last = last.max(x + 1);
+            }
+        }
+        if first >= last {
+            row.fill(0);
+            continue;
+        }
+        let (first, last) = ((first * w / gw).saturating_sub(near), ((last * w).div_ceil(gw) + near).min(w));
+        row[..first].fill(0);
+        row[last..].fill(0);
+    }
+}
+
 /// How light a texel is, 0 to 1, as shown (as [`apart`] reads it).
 fn light(format: DXGI_FORMAT, p: &[u8]) -> f32 {
     match format {
@@ -911,6 +950,10 @@ pub(super) fn answer() {
         l.a.Unmap(0, Some(&D3D12_RANGE::default()));
         l.b.Unmap(0, Some(&D3D12_RANGE::default()));
     }
+    // Where the gauge can go up (the lower right corner) what is read above it tells how far: all of it counts.
+    if l.home == h && let Some(gauge) = super::drawn_picture() {
+        only_over(&mut mask, [w, h], stride, (BESIDE_IT * l.tall as f32).round() as usize, &gauge);
+    }
     let seen = seen_mask(&mask, [w, h], stride, [l.home, l.tall], &shades);
     l.answered += 1;
     l.found += seen.over(0.0).0;
@@ -994,6 +1037,57 @@ mod tests {
         assert!((apart(DXGI_FORMAT_R16G16B16A16_FLOAT, &f(one), &f(quarter)) - 0.5).abs() < 1e-3);
     }
 
+
+    /// The dashboard as drawn at 1440p: its key panel at the upper right, the dials below over the whole width.
+    fn dashboard() -> Rgba {
+        let (width, height) = (520u32, 360u32);
+        let mut p = Rgba { width, height, pixels: vec![[0; 4]; (width * height) as usize], glass: vec![[0; 4]; (width * height) as usize] };
+        for y in 0..height {
+            for x in 0..width {
+                let at = (y * width + x) as usize;
+                p.glass[at][0] = if (y < 90 && x >= 220) || y >= 100 { 255 } else { 0 };
+                // The soft end of a shadow around the panel.
+                p.pixels[at][3] = if y < 95 && (200..220).contains(&x) { 9 } else { 0 };
+            }
+        }
+        p
+    }
+
+    /// What is found of a card drawn over `[x0, y0, x1, y1]` of the dashboard's picture shown `[w, h]` big.
+    fn card_over([x0, y0, x1, y1]: [usize; 4], [w, h]: [u32; 2]) -> usize {
+        let mut mask = vec![0u8; (w * h) as usize];
+        for y in y0..y1 {
+            mask[y * w as usize + x0..y * w as usize + x1].fill(DRAWN);
+        }
+        only_over(&mut mask, [w, h], 2, 8, &dashboard());
+        seen_mask(&mask, [w, h], 2, [h, 1440], &[]).over(0.0).0
+    }
+
+    #[test]
+    fn a_card_in_the_empty_corner_beside_the_key_panel_is_not_over_the_gauge() {
+        let whole = [520, 360];
+        assert_eq!(card_over([0, 0, 150, 40], whole), 0, "clancy's and Vodka Continued's cards at the top");
+        assert_eq!(card_over([0, 0, 205, 80], whole), 0, "up to the panel, not on it");
+        assert!(card_over([0, 0, 300, 40], whole) >= ENOUGH, "over the panel's left end");
+        assert!(card_over([0, 40, 150, 140], whole) >= ENOUGH, "over the dials' top");
+        assert!(card_over([100, 200, 200, 240], whole) >= ENOUGH, "over the dials");
+        assert!(card_over([230, 10, 500, 60], whole) >= ENOUGH, "on the panel");
+        // All of what lies on it still counts.
+        assert_eq!(card_over([0, 120, 520, 360], whole), 260 * 120);
+        // Pressed together as the game's picture in a window of another shape.
+        assert_eq!(card_over([0, 0, 90, 20], [390, 180]), 0);
+        assert!(card_over([0, 60, 90, 90], [390, 180]) >= ENOUGH);
+    }
+
+    #[test]
+    fn a_gauge_without_anything_drawn_or_with_a_broken_picture_takes_no_harm() {
+        let mut mask = vec![DRAWN; 100];
+        only_over(&mut mask, [10, 10], 1, 0, &Rgba { width: 10, height: 10, pixels: Vec::new(), glass: Vec::new() });
+        assert_eq!(mask, vec![DRAWN; 100], "no picture to go by: all counts, as before");
+        only_over(&mut mask, [10, 10], 1, 0, &Rgba { width: 10, height: 10, pixels: vec![[0; 4]; 100], glass: Vec::new() });
+        assert_eq!(mask, vec![0; 100]);
+        only_over(&mut [], [0, 0], 1, 0, &dashboard());
+    }
 
     const FRAME: Duration = Duration::from_millis(10);
 

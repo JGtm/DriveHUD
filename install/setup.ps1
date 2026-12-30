@@ -1,15 +1,15 @@
 # Installs or removes Evail's DriveHUD. Started by install.cmd and uninstall.cmd; works with the
-# PowerShell that comes with Windows. It changes nothing outside the folder of vodka or
-# larp-more-better and needs no administrator rights.
+# PowerShell that comes with Windows. It changes nothing outside the port's folder and needs no
+# administrator rights.
 #
-#   install:   looks for vodka and larp-more-better (or asks for the folder) and puts drivehud.dll in
+#   install:   looks for the ports it knows (Get-Port; or asks for the folder) and puts drivehud.dll in
 #              the mods folder there, as other mods go. The port's own files are not changed. Run it
 #              again to update.
 #              Coming from DriveHUD 1.x (which replaced vodka.exe): puts vodka's own vodka.exe back
 #              from vodka.exe.original and deletes evail.bin. Your keys and settings stay.
 #   uninstall: takes drivehud.dll, and the folder and log it makes, out of the mods folder.
 #
-# A path can be given too (or dropped on install.cmd): the folder of vodka or larp-more-better. -Yes
+# A path can be given too (or dropped on install.cmd): the folder of the port. -Yes
 # answers the questions with what was found.
 param(
     [Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Do,
@@ -21,6 +21,14 @@ $Version = '@VERSION@'
 $Dll = 'drivehud.dll'
 # Where it was turned off in the launcher's Mods tab (it renames the file).
 $OffNames = @("$Dll.off", "$Dll.disabled")
+# The ports' launchers, and what the messages call the ports.
+$Launchers = 'vodka-launcher', 'vodka-continued-launcher', 'larp-launcher', 'larpcity-launcher'
+$Known = 'vodka, Vodka Continued, larp-more-better and LarpCity'
+# The programs of other ports, by which their folder is found. A port that is not here works too when its
+# folder is given (Get-OtherPort).
+$Others = 'suspect-launcher', 'victory-suspect', 'suspect-classic', 'clancy-launcher', 'clancy', 'victory-bogdy-launcher', 'victory-amd', 'victory-nvidia', 'bogdy', 'vcrr-launcher', 'vcrr', 'palmline', 'mandy-launcher', 'leonida', 'polka', 'coroq-desktop', 'coroq-engine', 'yotikz'
+# What such a port calls itself in its switches, and its name.
+$Names = [ordered]@{ SUSPECT = 'Victory Suspect'; BOGDY = 'Victory Bogdy'; CLANCY = 'clancy-larp'; VCRR = 'vcrr'; PALMLINE = 'Palmline'; LEONIDA = 'Mandy'; DARNER = 'Polka'; COROQ = 'Coroq'; YOTIKZ = 'yotikz' }
 # Only the vodka.exe of DriveHUD 1.x has this text in it.
 $Mark = 'evail-keys.ini'
 
@@ -49,12 +57,50 @@ function Test-OldDriveHud([string]$file) {
 
 function Test-File([string]$folder, [string]$name) { Test-Path -LiteralPath (Join-Path $folder $name) -PathType Leaf }
 
+# What the port whose program is `file` calls itself: the switches the ports are started with stand in it
+# (SUSPECT_NO_MODS, BOGDY_MODS_DIR, COROQ_MODS). Nothing for a program that is no port, for a launcher and for the game.
+function Get-PortWord([string]$file) {
+    $size = (Get-Item -LiteralPath $file).Length
+    if ($size -gt 300MB -or (Split-Path -Leaf $file) -like 'game_*' -or (Split-Path -Leaf $file) -like '*launcher*') { return $null }
+    $text = try { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)) } catch { return $null }
+    foreach ($n in $Names.Keys) { if ($text -cmatch "${n}_(NO_MODS|MODS_DIR|MODS)") { return $n } }
+    if ($text -cmatch '([A-Z]{3,16})_(NO_MODS|MODS_DIR)') { return $Matches[1] }
+    # Victory Bogdy loads its mods in a library that is packed inside the program: there only its other switches show.
+    foreach ($n in $Names.Keys) { if ($text -cmatch "${n}_(HOME|CACHE_DIR|GAME_DIR)") { return $n } }
+    $null
+}
+
+# A port that is none of those Get-Port knows: any program here or in bin that has a port's switches in it. Of
+# the ports read (2026-12-29) all but two load the mods folder beside the program, and the one above bin when the
+# program is in bin. yotikz loads that one alone. Coroq has it in the user's settings folder.
+function Get-OtherPort([string]$path) {
+    $root = if ((Split-Path -Leaf $path) -in 'bin', 'mods') { Split-Path -LiteralPath $path } else { $path }
+    foreach ($d in (Join-Path $root 'bin'), $root) {
+        if (-not (Test-Folder $d)) { continue }
+        foreach ($exe in @(Get-ChildItem -LiteralPath $d -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 24)) {
+            $word = Get-PortWord $exe.FullName
+            if (-not $word) { continue }
+            $name = if ($Names.Contains($word)) { $Names[$word] } else { $exe.BaseName }
+            $beside = Join-Path $d 'mods'
+            $above = if ($d -ne $root) { Join-Path $root 'mods' }
+            $mods, $other = if ($word -eq 'COROQ') { (Join-Path $env:LOCALAPPDATA 'Coroq\mods'), $null }
+                elseif ($above -and ((Test-Folder $above) -or $word -eq 'YOTIKZ' -or -not (Test-Folder $beside))) { $above, $beside }
+                else { $beside, $above }
+            return [pscustomobject]@{ Kind = 'other'; Name = $name; Folder = $root; Game = $d; Mods = $mods; Other = $other }
+        }
+    }
+    $null
+}
+
 # The port in `path` (a folder, or a file in it): what it is, its folder as shown, the folder the game
 # program is in, the mods folder DriveHUD goes in, and another one the port looks in too.
 #   vodka:            vodka.exe, there or in bin. It loads the mods folder beside vodka.exe.
+#   Vodka Continued:  the same with vodka-continued.exe. Its native renderer runs as a larp.exe in a
+#                     folder of its own, and loads the same mods folder.
 #   larp-more-better: larp-launcher.exe (or lmb.toml) with larp.exe beside it (0.9 and later; its
 #                     setup makes it from tools\larp-convert.exe) or in bin (up to 0.8). It loads the
 #                     mods folder beside the launcher; up to 0.8 bin\mods too.
+#   LarpCity:         larpcity-launcher.exe with bin\larp.exe. It loads both mods folders.
 function Get-Port([string]$path) {
     if (-not $path) { return $null }
     $path = $path.Trim().Trim('"').TrimEnd('\')
@@ -63,20 +109,25 @@ function Get-Port([string]$path) {
     if (-not (Test-Folder $path)) { return $null }
     $path = (Get-Item -LiteralPath $path -Force).FullName
     foreach ($d in $path, (Join-Path $path 'bin')) {
-        if ((Test-Folder $d) -and (Test-File $d 'vodka.exe')) {
-            return [pscustomobject]@{ Kind = 'vodka'; Name = 'vodka'; Folder = $d; Game = $d; Mods = (Join-Path $d 'mods'); Other = $null }
+        if (-not (Test-Folder $d)) { continue }
+        foreach ($v in 'vodka-continued', 'vodka') {
+            if (-not (Test-File $d "$v.exe")) { continue }
+            $name = if ($v -eq 'vodka') { 'vodka' } else { 'Vodka Continued' }
+            return [pscustomobject]@{ Kind = $v; Name = $name; Folder = $d; Game = $d; Mods = (Join-Path $d 'mods'); Other = $null }
         }
     }
     $up = if ((Split-Path -Leaf $path) -in 'bin', 'mods') { Split-Path -LiteralPath $path }
     foreach ($d in $path, $up) {
         if (-not $d -or -not (Test-Folder (Join-Path $d 'bin'))) { continue }
-        if (-not ((Test-File $d 'larp-launcher.exe') -or (Test-File $d 'lmb.toml'))) { continue }
+        $city = Test-File $d 'larpcity-launcher.exe'
+        if (-not ($city -or (Test-File $d 'larp-launcher.exe') -or (Test-File $d 'lmb.toml'))) { continue }
         $game = if ((Test-File $d 'larp.exe') -or (Test-File $d 'tools\larp-convert.exe')) { $d } elseif (Test-File $d 'bin\larp.exe') { Join-Path $d 'bin' }
         if ($game) {
-            return [pscustomobject]@{ Kind = 'lmb'; Name = 'larp-more-better'; Folder = $d; Game = $game; Mods = (Join-Path $d 'mods'); Other = (Join-Path $d 'bin\mods') }
+            $name = if ($city) { 'LarpCity' } else { 'larp-more-better' }
+            return [pscustomobject]@{ Kind = 'lmb'; Name = $name; Folder = $d; Game = $game; Mods = (Join-Path $d 'mods'); Other = (Join-Path $d 'bin\mods') }
         }
     }
-    $null
+    Get-OtherPort $path
 }
 
 # The launcher's settings name the folder of vodka. They lie beside the launcher (portable) or in
@@ -95,7 +146,7 @@ function Read-Launcher([string[]]$folders) {
 # launcher or the game running now, by a shortcut to one of them (desktop, Start menu), or by a look in
 # the places such a download is unzipped to.
 function Get-LikelyFolders {
-    foreach ($p in @(Get-Process -Name 'vodka-launcher', 'vodka', 'larp-launcher', 'larp' -ErrorAction SilentlyContinue)) {
+    foreach ($p in @(Get-Process -Name ($Launchers + $Others + 'vodka', 'vodka-continued', 'larp') -ErrorAction SilentlyContinue)) {
         $at = try { $p.Path } catch { $null }
         if ($at) { Split-Path -Parent $at }
     }
@@ -106,7 +157,8 @@ function Get-LikelyFolders {
             if (-not (Test-Folder $place)) { continue }
             foreach ($link in @(Get-ChildItem -LiteralPath $place -Filter '*.lnk' -Recurse -Depth 2 -ErrorAction SilentlyContinue)) {
                 $target = try { $shell.CreateShortcut($link.FullName).TargetPath } catch { $null }
-                if ($target -match '\\(vodka|vodka-launcher|larp|larp-launcher)\.exe$') { Split-Path -Parent $target }
+                if ($target -match '\\((vodka|vodka-continued|larp)(-launcher)?|larpcity-launcher)\.exe$' -or
+                    ($target -and [IO.Path]::GetFileNameWithoutExtension($target) -in $Others)) { Split-Path -Parent $target }
             }
         }
     }
@@ -123,7 +175,9 @@ function Get-LikelyFolders {
         foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
             if ($d.Name -in $skip) { continue }
             foreach ($e in @($d) + @(Get-ChildItem -LiteralPath $d.FullName -Directory -ErrorAction SilentlyContinue)) {
-                if ((Test-File $e.FullName 'larp-launcher.exe') -or (Test-File $e.FullName 'vodka-launcher.exe') -or (Test-File $e.FullName 'vodka.exe')) { $e.FullName }
+                foreach ($n in $Launchers + $Others + 'vodka', 'vodka-continued') {
+                    if ((Test-File $e.FullName "$n.exe") -or (Test-File $e.FullName "bin\$n.exe")) { $e.FullName; break }
+                }
             }
         }
     }
@@ -140,12 +194,15 @@ function Select-Folder([string]$title) {
 
 # The ports on this PC, the one in use first.
 function Get-Ports {
-    $reg = (Get-ItemProperty -Path 'HKCU:\Software\VODKA' -ErrorAction SilentlyContinue).InstallDir
+    $both = 'Vodka Continued', 'VODKA'
+    $reg = @($both | ForEach-Object { (Get-ItemProperty -Path "HKCU:\Software\$_" -ErrorAction SilentlyContinue).InstallDir } | Where-Object { $_ })
     $likely = @(Get-LikelyFolders | Select-Object -Unique)
     $at = @()
     # The vodka.exe the launcher starts comes first of vodka's: it is the one in use.
-    foreach ($l in @(Read-Launcher (@((Join-Path $env:APPDATA 'app.skuza.vodka'), $reg) + $likely))) { $at += $l.larpExe }
-    $at += $reg, (Join-Path $env:LOCALAPPDATA 'VODKA')
+    # (Vodka Continued's launcher keeps its settings in the same folder.)
+    foreach ($l in @(Read-Launcher (@(Join-Path $env:APPDATA 'app.skuza.vodka') + $reg + $likely))) { $at += $l.larpExe }
+    $at += $reg
+    $at += $both | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ }
     $at += $likely
     $seen = @()
     foreach ($p in $at) {
@@ -160,7 +217,7 @@ function Find-Ports {
         foreach ($p in $Paths) {
             $port = Get-Port $p
             # A folder given that is no port's: say so, never go on to another one.
-            if (-not $port) { Stop-Here "Neither vodka nor larp-more-better is in $p. Nothing was changed." }
+            if (-not $port) { Stop-Here "No port of the game that loads mods is in $p. Nothing was changed." }
             $port
         }
         return
@@ -179,22 +236,23 @@ function Find-Ports {
             if ($answer -match '^\d{1,3}$' -and [int]$answer -ge 1 -and [int]$answer -le $found.Count) { return $found[[int]$answer - 1] }
         }
     }
-    if ($Yes) { Stop-Here 'No folder of vodka or larp-more-better found. Give its path: install.cmd "D:\path\to\the\folder"' }
+    if ($Yes) { Stop-Here "No port of the game found. Give the folder's path: install.cmd `"D:\path\to\the\folder`"" }
     while ($true) {
-        Say 'Choose the folder of vodka (vodka.exe is in it) or larp-more-better (larp-launcher.exe is in it) in the window that opens.' White
-        $chosen = Select-Folder 'The folder of vodka (vodka.exe) or larp-more-better (larp-launcher.exe)'
+        Say 'Choose the folder that your launcher is in, in the window that opens.' White
+        $chosen = Select-Folder "The folder your launcher is in: $Known"
         if (-not $chosen) { Stop-Here 'No folder chosen. Nothing was changed.' }
         $port = Get-Port $chosen
         if ($port) { return $port }
-        Say "Neither vodka nor larp-more-better is in $chosen" Yellow
+        Say "No port of the game that loads mods is in $chosen" Yellow
     }
 }
 
 function Assert-NotRunning($port) {
-    $names = if ($port.Kind -eq 'vodka') { 'vodka' } else { 'larp', 'larp-znver*', 'larp-alderlake*' }
+    $names = switch ($port.Kind) { 'vodka' { 'vodka' } 'vodka-continued' { 'vodka-continued', 'larp' } 'other' { @(Get-ChildItem -LiteralPath $port.Game -Filter '*.exe' -File | ForEach-Object { $_.BaseName }) } default { 'larp', 'larp-znver*', 'larp-alderlake*' } }
     foreach ($p in @(Get-Process -Name $names -ErrorAction SilentlyContinue)) {
         $at = try { $p.Path } catch { $null }
-        if (-not $at -or (Split-Path -Parent $at) -in $port.Game, $port.Folder, (Join-Path $port.Folder 'bin')) { Stop-Here 'The game is running. Close it first, then run this again.' }
+        $native = $port.Kind -eq 'vodka-continued' -and $at -match '\\native\\[0-9a-f]{32}\\larp\.exe$'
+        if (-not $at -or $native -or (Split-Path -Parent $at) -in $port.Game, $port.Folder, (Join-Path $port.Folder 'bin')) { Stop-Here 'The game is running. Close it first, then run this again.' }
     }
 }
 
@@ -206,10 +264,12 @@ function Get-OwnFiles([string]$mods, [switch]$DllOnly) {
     foreach ($n in $names) { if (Test-File $mods $n) { Join-Path $mods $n } }
 }
 
-# Whether DriveHUD, 1.x too, is in the port.
+# Whether DriveHUD, 1.x too, is in the port. (The settings stay in mods\drivehud when it is taken out.)
 function Test-Installed($port) {
     foreach ($m in $port.Mods, $port.Other) {
-        if ($m -and (@(Get-OwnFiles $m -DllOnly) -or (Test-Folder (Join-Path $m 'drivehud')))) { return $true }
+        if (-not $m) { continue }
+        $folder = Join-Path $m 'drivehud'
+        if (@(Get-OwnFiles $m -DllOnly) -or ((Test-Folder $folder) -and (Get-ChildItem -LiteralPath $folder -File -Filter 'zrox_speedometer*.dll'))) { return $true }
     }
     $port.Kind -eq 'vodka' -and ((Test-OldDriveHud (Join-Path $port.Game 'vodka.exe')) -or (Test-File $port.Game 'evail.bin'))
 }
@@ -287,6 +347,7 @@ function Install-Into($port, [string]$new) {
     }
     if ($port.Kind -eq 'vodka') { Remove-OldDriveHud $port.Game }
     if ($off) { Say "It is turned off in the launcher's Mods tab: turn it on there to use it." Yellow }
+    elseif ($port.Name -eq 'Coroq') { Say 'Coroq loads only the mods that are turned on: turn DriveHUD on in its launcher.' Yellow }
 }
 
 function Install-DriveHud {

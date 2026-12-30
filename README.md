@@ -4,15 +4,19 @@
 
 **Evail's DriveHUD** is a speedometer and GPS HUD mod for GTA VI on PC:
 a speedometer in four styles, your GPS route next to it and out in the world, a key panel for the
-vehicle's functions and a small settings menu of its own (F3). It is a mod for
-vodka and [larp-more-better](https://github.com/larp-more-better/larp-more-better): one file, `drivehud.dll`, in the `mods` folder.
+vehicle's functions and a small settings menu of its own (F3). It is one file, `drivehud.dll`, for the `mods` folder
+of [larp-more-better](https://github.com/larp-more-better/larp-more-better), Vodka Continued, Suspect, vodka and other Windows ports of the game that load mods.
 It replaces none of their files, so it works beside other mods and goes on working after an update.
 
 It is not a mod menu: no spawning and no cheats, only what you see while driving and the vehicle's own functions.
 
 ![Four styles](images/gallery-7-styles.jpg)
 
+![Put it where you like](images/gallery-9-move.jpg)
+
 ![Petrol, nitrous and engine meters](images/gallery-8-meters.jpg)
+
+![Made for electric cars too](images/gallery-10-electric.jpg)
 
 ![Looks like the minimap, by day and by night](images/gallery-1-speedometer.jpg)
 
@@ -30,18 +34,23 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 - **Speedometer** while you're in a vehicle: a dial for each kind of vehicle
   (car, motorcycle, bicycle, boat, plane, helicopter ...), with gear and RPM in cars.
+- **Put it where you like**: *Move* in the menu, then the arrow keys, the d-pad or the left stick. It can't end up outside the picture. There are five fixed places too: lower right (the default), lower middle, beside the minimap (it follows the minimap's size), lower left (for playing with the minimap off) and right middle.
 - **Four styles**: *Standard* (a dial), *Minimal* (the numbers and the lamps that are on),
   *Dashboard* (two round dials, speed and RPM, with the lamps between them) and *Windshield* (no box,
   only light on the glass).
-- **Petrol, engine and nitrous** in the *Dashboard* style: how much is left in the tank, how whole the
-  engine is, and the nitrous when the car has it. A meter turns amber and then red when it runs low, and
+- **Petrol and engine**: how much is left in the tank and how whole the engine is, in every style but *Minimal*.
+  *Dashboard* and *Windshield* have the nitrous too, when the car has it. A meter turns amber and then red when it runs low, and
   the nitrous lights up while you use it.
+- **Lamps like in a real car**: high beams, turn signals, hazard lights, open door, trunk, hood and flat tyre. They follow the car itself, no matter who switched them on.
+- **Electric cars** have OFF, P, D and R, a battery and power in percent, and turn green while they slow down.
+- **P when parked**, and the **lean angle** on motorcycles.
 - **Your GPS route**, in the colour it has on the map:
   - *Route in HUD* (on from the start): the next turn, how far it is, and how far is left to the goal.
   - *Route in world* (off from the start): a row of big arrows at every turn, as in the game's
     own races: it starts at the edge of the road you come in on and sweeps round the corner.
     Motorway exits and forks get arrows too, and a roundabout gets one row, at the way out.
     A pin stands up in the air at the goal. The faster you drive, the earlier the arrows come up.
+    Too many arrows? Choose three, or one big one straight ahead.
 - **Looks like the game's own minimap**: the same frosted glass, corners and light frame, with the
   map's light colours by day and its dark ones by night.
 - **Never in the way of the game's own choices**: when the game shows something in that corner
@@ -55,27 +64,22 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 - **Hidden in first person**, where the vehicle has a dashboard of its own. You can turn this off.
 - **Clean screen**: hides everything the mod draws, for pictures and video. Give it your own key with Tab.
 - **km/h or mph**.
-- **Where and how big**: lower right (the default), lower middle, beside the minimap (it follows the minimap's size), lower left (for playing
-  with the minimap off) or right middle, at 80, 100, 125 or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
+- **Four sizes**: 80, 100, 125 or 150 %. It scales with the screen height, so it fits 1080p, 1440p, 4K and ultrawide alike.
+- **How see-through**: frosted glass, light, clear or no background at all.
+- **Fades when parked**, if you like: dim or gone while you stand still, and back as soon as you drive.
 - **Key panel** above the speedometer: an icon and a keycap for each vehicle function that has a
   key (high beams, hazard lights, windows, trunk, hood, lock, engine), lit while it is on, plus the
   game's own headlight key.
 - **A small menu (F3)** in the speedometer's own look, just above it (or beside it, where there is
   no room above). On a controller: hold the **right stick** in first, then press **d-pad down**.
-  - Speedometer on or off
-  - Key panel on or off
-  - Style: Standard, Minimal, Dashboard or Windshield
-  - Units: km/h or mph
-  - Position: lower right, lower middle, beside the minimap, lower left or right middle
-  - Size: small, normal, large or extra large
-  - Hide in first person
-  - Route in HUD, Route in world
-  - Clean screen
-  - Menu key: pick the key that opens the menu
-  - The seven vehicle functions: Enter switches one, **Tab** gives it your own key
+  - On the first page: Speedometer on or off, and *Menu key* to pick the key that opens the menu
+  - **Look**: Style, Background, Size, Position, Move, Units
+  - **Visibility**: Hide in first person, Fade when parked, Clean screen
+  - **Route**: Route in HUD, Route in world, Arrows
+  - **Vehicle**: Key panel on or off, and the seven vehicle functions: Enter switches one, **Tab** gives it your own key
   - Your choices are kept for the next time you start the game, in `mods\evail-speedometer\store.txt` next to `game_scarlett_master.exe`, with a copy in `mods\drivehud\settings.txt` in case that folder is write-protected
-- **Your own keys**: go to a function's row, press **Tab**, then the key. The keys are kept in
-  `evail-keys.ini`, next to vodka's `bindings.ini`. You can move that file into the `mods` folder, to
+- **Your own keys**: go to a function's row on the *Vehicle* page, press **Tab**, then the key. The keys are kept in
+  `evail-keys.ini`, next to the port's `bindings.ini`. You can move that file into the `mods` folder, to
   have it with your other mods' settings.
   - **Another key for the menu**: go to the *Menu key* row, press **Enter** and then the key you want.
     It works at once. **Backspace** instead of a key puts F3 back. (It was F4 up to v1.3.0. If you
@@ -87,48 +91,64 @@ It is not a mod menu: no spawning and no cheats, only what you see while driving
 
 ## Before you start
 
-- **vodka** or **larp-more-better**, with the game's **build 1.0.2.1**. Tested with vodka v0.8.1, v0.9.0 and v0.9.1 and larp-more-better v0.8.1, v0.9.0 and v0.9.1. Other forks that load mods from a `mods` folder should work too, but are not tested.
+- A **port that loads mods from a `mods` folder**, with the game's **build 1.0.2.1**:
+
+| Port | Tried with | Where its mods folder is |
+|---|---|---|
+| larp-more-better | v0.8.1 to v0.9.1 | beside `larp-launcher.exe` |
+| Vodka Continued | v1.1.4, its native renderer too | beside `vodka-continued.exe` |
+| Suspect | v3.1.1 | in the main folder or in `bin` |
+| clancy-larp | v3.1.8 | in the main folder |
+| Victory Bogdy | v3.4.1, built from its source (its NVIDIA program is not tried) | in the main folder |
+| vodka | v0.8.1 to v0.9.1 | beside `vodka.exe` |
+| LarpCity, Mandy, Palmline, vcrr, yotikz | not tried by me, should work | `install.cmd` finds it |
+| Coroq | not tried by me, should work | `%LOCALAPPDATA%\Coroq\mods`, and turn DriveHUD on in its launcher |
+
+  A port that is not here works too if it has a `mods` folder: give `install.cmd` its folder. PengVIn (Linux) can't load it.
 - **Single player only.**
 - You need **your own game files** (build 1.0.2.1), dumped from your own console. Nothing from the game is in this repository or the download: DriveHUD reads the game in memory while it runs. If the game is another build, DriveHUD stays out and says so in `mods\DriveHUD.log`.
 
 ## Mods it is tested with
 
-DriveHUD works beside the other mods in the `mods` folder. These have been run together with it, all at the same time, in vodka v0.9.0 and larp-more-better v0.8.1:
+DriveHUD works beside the other mods in the `mods` folder. These have been run together with it, in vodka v0.9.0 or in larp-more-better v0.8.1 to v0.9.1. Those marked with a * ran all at the same time in larp-more-better v0.9.1:
 
 | Mod | Version | Good to know |
 |---|---|---|
 | [ViceHook](https://github.com/0x000NULL/vicehook) | 0.28.1 | |
-| [Kerosene](https://github.com/ACDevkit/Kerosene) | 0.14.2 | Its *Clean Recording Mode* is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
-| [x3GPS](https://github.com/Alexr03/x3GPS) | 0.3.1 | The two share the work, see below. |
+| [Kerosene](https://github.com/ACDevkit/Kerosene) | 0.15.0 * | Its *Clean Recording Mode* is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
+| [x3GPS](https://github.com/Alexr03/x3GPS) | 0.4.0 * | The two share the work, see below. |
 | [ViceX](https://github.com/DracoZs/ViceX) | 2.2.0 | Needs DriveHUD v2.2.2 or newer. Run beside DriveHUD alone, in larp-more-better v0.9.1. Its quick wheel is on F3 from the start, as DriveHUD's menu is: change one of the two keys. |
-| [VISE](https://github.com/letilav0/VISE) | 1.1.0 | Run in larp-more-better v0.9.1. |
-| [VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) | 1.1.0 | |
+| [VISE](https://github.com/letilav0/VISE) | 1.2.1 * | Never together with ViceHook: use one of the two. |
+| [VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) | 1.2.0 * | |
+| [Real Florida Overhaul](https://github.com/ZBGC/Real-Florida-Overhaul) | 3.2.3 * | |
+| [Bank Heist Mod](https://github.com/SIEMIPIER/Bank-Heist-Mod) | 1.1.0 * | |
+| [More Saved Outfits](https://github.com/Vausito/more-saved-outfits-and-rename) | 1.2.0 * | |
 | [Real Car Logos](https://github.com/robin00795/gta6-real-car-logos) | 1.6 | |
 
 Another mod that is not here will most likely work too, it has just not been tried. Does one of them not get along with DriveHUD? [Tell me](https://github.com/evaildev/DriveHUD/issues/new/choose).
 
-**With x3GPS**: DriveHUD's *Route in HUD* follows the route x3GPS finds. When x3GPS shows its own arrows on the road (`arrows = 1` in `x3gps.ini`), they lead to the mark you set on the map, and DriveHUD's *Route in world* adds the pin at the goal and the arrows for the game's own routes, such as missions. There is never a double set of arrows.
+**With x3GPS**: DriveHUD's *Route in HUD* follows the route x3GPS finds. When x3GPS shows its own arrows on the road (`arrows = 1` in `x3gps.ini`), DriveHUD's *Route in world* adds only the pin at the goal, on missions too. There is never a double set of arrows.
 
 **Overlays**: ReShade 6.9.1 has been run in the game together with DriveHUD, and the overlays of Steam, the NVIDIA App, Discord and RivaTuner in a test window. If another program takes over the game's picture, DriveHUD notices and takes its place back after a few seconds.
 
 ## Download (no building)
 
-1. Install vodka or [larp-more-better](https://github.com/larp-more-better/larp-more-better/releases) the normal way, and check that the game runs.
+1. Install one of the ports above the normal way, and check that the game runs.
 2. Download the zip from this repository's [Releases](https://github.com/evaildev/DriveHUD/releases) and unzip it to a folder.
-3. Double-click **`install.cmd`**. It finds vodka and larp-more-better, or asks for the folder, and puts `drivehud.dll` in the `mods` folder there. Nothing else is changed.
+3. Double-click **`install.cmd`**. It finds the port, or asks for its folder, and puts `drivehud.dll` in the `mods` folder there. Nothing else is changed.
 4. Start the game as usual and get in a vehicle. **F3** opens the menu (on a controller: hold the right stick in, then press d-pad down).
 
-**By hand**: copy `files\drivehud.dll` into the `mods` folder (make it if it is not there). For **vodka** that is beside `vodka.exe`, for **larp-more-better** beside `larp-launcher.exe`. That is all.
+**By hand**: copy `files\drivehud.dll` into the `mods` folder (make it if it is not there). The table above says where it is for each port. That is all.
 
 **To turn it off**, use the launcher's **Mods** tab. **To remove it**, double-click **`uninstall.cmd`**, or delete `drivehud.dll`, the `drivehud` folder and `DriveHUD.log` from the `mods` folder.
 
-`install.cmd` and `uninstall.cmd` need no administrator rights and change only the folder of vodka or larp-more-better. They start [`setup.ps1`](install/setup.ps1), which you can read first. The download's `drivehud.dll` is built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
+`install.cmd` and `uninstall.cmd` need no administrator rights and change only the port's folder. They start [`setup.ps1`](install/setup.ps1), which you can read first. The download's `drivehud.dll` is built from this repository with `.\build.ps1 -Release`, and `SHA256SUMS.txt` lists the checksums.
 
 ## Updating
 
 - **From DriveHUD 1.x or Evail Speedometer** (which replaced `vodka.exe`): run `install.cmd` from the new download. It puts vodka's own `vodka.exe` back (from `vodka.exe.original`) and deletes `evail.bin`, which is not needed any more. Your settings and keys are kept.
 - **A new DriveHUD**: run `install.cmd` again, or replace `drivehud.dll` in the `mods` folder.
-- **A new vodka or larp-more-better**: usually nothing to do, DriveHUD stays in the `mods` folder. If it no longer shows after an update, get the newest DriveHUD. larp-more-better v0.9.0 needs DriveHUD v2.2.1 or newer.
+- **A new version of your port**: usually nothing to do, DriveHUD stays in the `mods` folder. If it no longer shows after an update, get the newest DriveHUD. larp-more-better v0.9.0 needs DriveHUD v2.2.1 or newer.
 - **A new build of the game** needs a new DriveHUD. Until then DriveHUD stays out, the game runs as if it were not there, and a short note on the screen says so.
 
 ## If something does not work
@@ -148,7 +168,7 @@ DriveHUD writes what it does in **`DriveHUD.log`**, in the `mods` folder. [Open 
 
 ## How it works
 
-When vodka or larp-more-better starts, it loads `drivehud.dll` with its other mods. DriveHUD waits for the game, checks that it is build 1.0.2.1 by looking at the game's code in memory (it knows what the port's own loader and other mods change there, and stays out if anything else is different), and links its mod (`zrox_speedometer.dll`, written to `mods\drivehud\`) into the game. The HUD is drawn on the game's own Direct3D 12 frames, under the game's interface where it can be.
+When the port starts, it loads `drivehud.dll` with its other mods. DriveHUD waits for the game, checks that it is build 1.0.2.1 by looking at the game's code in memory (it knows what the port's own loader and other mods change there, and stays out if anything else is different), and links its mod (`zrox_speedometer.dll`, written to `mods\drivehud\`) into the game. The HUD is drawn on the game's own Direct3D 12 frames, under the game's interface where it can be.
 
 ## Keys in the menu
 
@@ -158,14 +178,15 @@ When vodka or larp-more-better starts, it loads `drivehud.dll` with its other mo
 | Up, Down | D-pad or left stick up, down | Move |
 | Page Up, Page Down | LB, RB | Move a page |
 | Enter | A | Switch the row |
-| Esc | B | Close |
+| Esc | B | Back, or close from the first page |
+| Enter on *Move*, then the arrow keys | A, then the d-pad or the left stick | Move the speedometer. Enter (A) keeps the place, Esc (B) puts it back |
 | Enter on *Menu key*, then a key | | Pick the key that opens the menu |
 | Tab, then a key | | Give the highlighted function a key |
 | Tab, then Backspace | | Take the function's key away |
 
 Keys are set from the keyboard. On a controller, the right stick must be held in before d-pad down
 is pressed: the other way round is the game's own shortcut for setting a destination. While the menu
-is open, the game gets neither the keyboard nor the controller.
+is open, the game gets neither the keyboard, the mouse nor the controller.
 
 ## Known limits
 
@@ -174,8 +195,12 @@ is open, the game gets neither the keyboard nor the controller.
   above a message on the phone and while you hold d-pad up (to talk to someone), and hides while you hold
   the vehicle menu open. The other places on the screen do not need this. It does the same in a smaller picture
   if it cannot see the interface there either. A race in 4K is not tried yet: its lap and time may end up behind it.
-- **Not tried yet**: AMD and Intel graphics cards, HDR, and controllers. They should work. If you have one
-  of them, please tell how it goes.
+- With a **native renderer** (Vodka Continued has one, Victory Bogdy is one) the speedometer can't see what the game shows behind it: there too it stands a little higher from the start.
+- **While the menu is open** the speedometer stands still, also when a message comes up behind it. It makes way when you close the menu.
+- **High beams** stay on only while the headlights are on (H). Without them the game gives a short flash.
+- A **PlayStation controller** that the port reads by itself (larp-more-better, Vodka Continued, LarpCity) can't open the menu. Use the keyboard.
+- Some ports use **F3** for something of their own: pick another key under *Menu key*.
+- **Not tried yet**: AMD and Intel graphics cards. They should work. If you have one, please tell how it goes.
 
 ## Credits
 

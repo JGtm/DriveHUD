@@ -616,6 +616,8 @@ pub struct GameMovie {
     pub name: alloc::string::String,
     /// Draw order (lower is drawn first).
     pub order: i32,
+    /// The movie view it shows, to know the movie again in [`JobMovie::of`]. 0: none.
+    pub view: usize,
 }
 
 /// The game's movies on screen now, in draw order (Z-ROX's own movies excluded).
@@ -643,6 +645,7 @@ pub fn game_movies() -> Vec<GameMovie> {
                     component: c,
                     name,
                     order: rd::<i32>(c + mc::ORDER),
+                    view: rd::<usize>(c + mc::VIEW),
                 });
             }
         }
@@ -747,7 +750,8 @@ unsafe fn view_root(view: usize) -> Result<usize, CallError> {
     Ok(root)
 }
 
-/// Runs `f` holding the UI scene manager's lock, which the game holds while it advances movies.
+/// Runs `f` holding the UI scene manager's lock. The game holds it while it queues its scenes, not
+/// while it moves their movies on: for that see [`JobMovie`].
 unsafe fn ui_locked<R>(mgr: usize, f: impl FnOnce() -> R) -> R {
     let lock = mgr + ui_scene::MGR_LOCK;
     call!(g::LOCK_ENTER, fn(usize))(lock);
@@ -803,7 +807,60 @@ unsafe fn game_movie_root(m: &GameMovie) -> Result<(usize, usize), CallError> {
     Ok((mgr, view_root(view)?))
 }
 
-/// Reads an ActionScript variable of one of the game's movies (`"root.visible"`).
+/// The movie of the scene that the game's own job on this thread has just moved on
+/// ([`g::UI_SCENE_JOB`]). Only there is it safe to ask one of the game's movies something by its
+/// ActionScript: at any other time another thread may be rebuilding what it shows, and the call then
+/// walks into what is gone already (DriveHUD v2.2.2 crashed so, after minutes, issue 22).
+pub struct JobMovie {
+    root: usize,
+}
+
+impl JobMovie {
+    /// The view of `scene`.
+    ///
+    /// # Safety
+    /// `scene` is the scene the job on this thread holds.
+    pub unsafe fn view(scene: usize) -> usize {
+        rd::<usize>(scene + ui_scene::VIEW)
+    }
+
+    /// The movie in that view, if it is ready and runs ActionScript 3.
+    ///
+    /// # Safety
+    /// `view` is that of the scene the job on this thread holds.
+    pub unsafe fn of(view: usize) -> Option<Self> {
+        (view != 0).then(|| view_root(view).ok()).flatten().map(|root| Self { root })
+    }
+
+    /// Reads a variable (`c"root.visible"`).
+    pub fn get(&self, path: &core::ffi::CStr) -> Option<Out> {
+        let mut out = Value::empty();
+        // SAFETY: the root was checked by class; the job on this thread is the only one at the movie.
+        unsafe {
+            let get: extern "C" fn(usize, *mut Value, *const c_char) -> bool = core::mem::transmute(rd::<usize>(rd::<usize>(self.root) + mv::VT_GET_VARIABLE));
+            let ok = get(self.root, &mut out, path.as_ptr());
+            let got = out.take();
+            ok.then_some(got)
+        }
+    }
+
+    /// Calls a function (`c"root.hitTestPoint"`).
+    pub fn call(&self, path: &core::ffi::CStr, args: &[Arg<'_>]) -> Option<Out> {
+        let (vals, _strings) = values(args);
+        let mut out = Value::empty();
+        // SAFETY: as in `get`; the arguments and the result live across the call.
+        unsafe {
+            let invoke: extern "C" fn(usize, *const c_char, *mut Value, *const Value, u32) -> bool =
+                core::mem::transmute(rd::<usize>(rd::<usize>(self.root) + mv::VT_INVOKE));
+            let ok = invoke(self.root, path.as_ptr(), &mut out, vals.as_ptr(), vals.len() as u32);
+            let got = out.take();
+            ok.then_some(got)
+        }
+    }
+}
+
+/// Reads an ActionScript variable of one of the game's movies (`"root.visible"`). Not safe against the
+/// game's own job for the movie: see [`JobMovie`].
 pub fn game_movie_get(m: &GameMovie, path: &str) -> Result<Out, CallError> {
     // SAFETY: the component, its view and root are checked before use.
     unsafe {

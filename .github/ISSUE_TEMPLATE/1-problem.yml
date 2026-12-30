@@ -28,7 +28,7 @@ body:
     id: version
     attributes:
       label: DriveHUD version
-      placeholder: v2.2.2
+      placeholder: v3.0.0
     validations:
       required: true
   - type: dropdown
@@ -36,8 +36,12 @@ body:
     attributes:
       label: What do you play with?
       options:
-        - vodka
         - larp-more-better
+        - Vodka Continued
+        - Suspect
+        - clancy-larp
+        - Victory Bogdy
+        - vodka
         - Another one (write which below)
     validations:
       required: true

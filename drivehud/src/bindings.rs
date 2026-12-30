@@ -132,10 +132,13 @@ pub fn larp_config() -> Option<PathBuf> {
 /// The bindings.ini vodka uses: `LARP_MNK_BINDINGS`, else one up from a `bin` folder, else beside
 /// vodka.exe, else `%LOCALAPPDATA%\larp` (`LARP_DATA_DIR` first); the first of those that is there.
 pub fn path() -> Option<PathBuf> {
-    let env = std::env::var_os("LARP_MNK_BINDINGS").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let env = crate::port::switch_os("MNK_BINDINGS").map(PathBuf::from);
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    let local = std::env::var_os("LARP_DATA_DIR").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from);
-    resolve(env, exe_dir.as_deref(), local.as_deref(), &|p: &Path| p.is_file())
+    let local = crate::port::switch_os("DATA_DIR").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from);
+    let named = env.is_some();
+    let found = resolve(env, exe_dir.as_deref(), local.as_deref(), &|p: &Path| p.is_file());
+    // Ports of another name have it in a folder of that name.
+    found.or_else(|| crate::port::data_folders().into_iter().filter(|_| !named).map(|d| d.join("bindings.ini")).find(|p| p.is_file()))
 }
 
 fn resolve(env: Option<PathBuf>, exe_dir: Option<&Path>, local: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {

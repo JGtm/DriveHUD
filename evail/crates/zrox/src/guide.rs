@@ -14,6 +14,8 @@ use crate::route::{flat, Bend, BACK, Corner, OnRoad, Route, Sign, CHORD, OPEN, S
 /// A route found again still has the same turn when it passes this near to where that was, and to
 /// where it led, [`OUT`] metres on.
 const SAME: f32 = 12.0;
+/// More metres than anyone drives from one look to the next: then the route itself is another.
+const OTHER_ROUTE: f32 = 60.0;
 const OUT: f32 = 20.0;
 /// The tail of a turn the player is past is no turn of its own, this near to it.
 const TAIL: f32 = 30.0;
@@ -32,6 +34,12 @@ const LANE: f32 = 80.0;
 /// this many degrees off from both the route's own ways.
 const WAYS: [f32; 3] = [24.0, 14.0, 30.0];
 const WAYS_OFF: f32 = 40.0;
+/// Or it bends a little on its way: it is there at each of these distances, never more than a step of
+/// [`WAY_STEP`] degrees aside of where it was at the last.
+const WINDS: [f32; 5] = [14.0, 18.0, 22.0, 26.0, 30.0];
+const WAY_STEP: usize = 6;
+/// And it has come this far from the route by then: the other half of a divided road keeps beside it.
+const WINDS_OFF: f32 = 24.0;
 /// Some roads the game doesn't know as such, as ramps under a motorway. The route is on one, and not
 /// on a driveway, where it has been on a road before and comes out on one again: at least so many
 /// places in a row, this far apart, looked for this far each way.
@@ -152,6 +160,8 @@ pub struct Beside {
 #[derive(Default)]
 pub struct Guide {
     next: Option<Next>,
+    /// The metres left when this was last asked.
+    left: Option<f32>,
     count: u32,
     /// The turn the player last went through: where, and which way (1 left, -1 right).
     passed: Option<(Vec3, f32)>,
@@ -231,11 +241,15 @@ impl Guide {
     /// The turn as it was seen first, on the route as it is now; gone when the player is past it or
     /// the route no longer goes there.
     fn settle(&mut self, r: &Route, left: f32) {
+        let before = self.left.replace(left);
         let Some(n) = &mut self.next else { return };
         let c = &mut n.corner;
+        // Another route, as to a new mark: the turn is as far from the player as before, but not from the goal.
+        // (Counted from there it was taken for one the player had gone through, and left out, 2026-12-29.)
+        let other = before.is_some_and(|b| (b - left).abs() > OTHER_ROUTE);
         // In the turn itself the route is only what is left of it.
-        if c.left < r.length() {
-            let (there, off) = r.near(c.at, c.left, 60.0);
+        if other || c.left < r.length() {
+            let (there, off) = if other { r.near(c.at, left, TURN_AHEAD + OTHER_ROUTE) } else { r.near(c.at, c.left, 60.0) };
             if off > SAME {
                 self.next = None;
                 return;
@@ -345,8 +359,9 @@ impl Guide {
 
     /// Looks for exits a little farther on, as far as they are looked for.
     fn look_for_forks(&mut self, r: &Route, left: f32, on_road: OnRoad<'_>, traffic: Traffic<'_>) {
-        // Another route, or the player has turned back on it: from the start.
-        if self.looked.is_some_and(|(l, at)| l > left || r.at(l).distance(at) > 5.0) {
+        // Another route, or the player has turned back on it: from the start. (One that leads another way to
+        // where the last one went shows only at the exits it no longer has.)
+        if self.looked.is_some_and(|(l, at)| l > left || r.at(l).distance(at) > 5.0) || self.forks.iter().any(|f| f.left < left && r.near(f.at, f.left, SAME).1 > SAME) {
             self.looked = None;
             self.forks.clear();
         }
@@ -484,6 +499,21 @@ impl Route {
         self.corner(&Bend { start: middle + 4.0, end: middle - 12.0, total, counted: middle + 4.0, middle, room: OPEN }, &|_| None)
     }
 
+    /// Whether a road that bends a little leads on from `b` in one of the `free` directions, all round it.
+    fn winds(&self, b: &Bend, free: &[Option<Vec3>], on_road: OnRoad<'_>) -> bool {
+        let p = self.at(b.middle);
+        let mut there = alloc::vec![true; free.len()];
+        for m in WINDS {
+            let near = |i: usize| there[i] || there[(i + 1) % free.len()] || there[(i + free.len() - 1) % free.len()];
+            there = (0..free.len()).map(|i| near(i) && free[i].is_some_and(|d| on_road(p + d * m) == Some(true))).collect();
+            if !there.contains(&true) {
+                return false;
+            }
+        }
+        let far = WINDS[WINDS.len() - 1];
+        (0..free.len()).any(|i| there[i] && free[i].is_some_and(|d| self.near(p + d * far, b.middle, far + 20.0).1 > WINDS_OFF))
+    }
+
     /// Whether another road leads on from `b`.
     fn ways(&self, b: &Bend, on_road: OnRoad<'_>) -> Ways {
         let p = self.at(b.middle);
@@ -507,7 +537,9 @@ impl Route {
             let long = Vec3::new(way.x, way.y, 0.0).length();
             long > 1.0 && (d.x * way.x + d.y * way.y) / long > toward(WAYS_OFF).y
         };
-        let other = (0..60).map(|i| toward(i as f32 * 6.0)).any(|d| !own(d, back) && !own(d, on) && WAYS.iter().all(|&m| on_road(p + d * m) == Some(true)));
+        let free = (0..360 / WAY_STEP).map(|i| toward((i * WAY_STEP) as f32));
+        let free: Vec<Option<Vec3>> = free.map(|d| (!own(d, back) && !own(d, on)).then_some(d)).collect();
+        let other = free.iter().flatten().any(|&d| WAYS.iter().all(|&m| on_road(p + d * m) == Some(true))) || self.winds(b, &free, on_road);
         // The turn itself and the way to it or from it on a ramp the game doesn't know, though it ends on
         // a road: the game can't tell what other ways there are. (One place off the road is only a
         // route that cuts a corner.)
@@ -752,6 +784,57 @@ mod tests {
             };
             all.iter().flat_map(|l| l.windows(2).map(near).collect::<Vec<_>>()).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at, h)| (at, h))
         }
+    }
+
+    /// The player sets a new mark while the next turn's arrows are up: the turn stays the next one, whether
+    /// the new route is shorter or longer, and is gone through like any other (2026-12-29).
+    #[test]
+    fn a_new_mark_keeps_the_next_turn() {
+        let head = [(-352., 2102.), (-353., 2109.), (-353., 2115.), (-354., 2123.), (-349., 2130.), (-341., 2131.), (-320., 2133.), (-296., 2135.), (-285., 2134.), (-279., 2125.), (-279., 2117.)];
+        let to = |on: &[(f32, f32)]| Route::new(head.iter().chain(on).map(|&(x, y)| Vec3::new(x, y, 2.0)).collect()).unwrap();
+        let (long, short) = (to(&[(-279., 2000.), (-279., -1200.)]), to(&[(-279., 2000.), (-279., 1700.)]));
+        let on = roads(&[
+            (&[(-352., 2000.), (-354., 2123.), (-354., 2300.)], 7.0),
+            (&[(-354., 2130.), (-341., 2131.), (-285., 2134.), (-200., 2136.)], 6.0),
+            (&[(-282., 2134.), (-279., 2117.), (-279., -1200.)], 5.0),
+        ]);
+        for (a, b) in [(&long, &short), (&short, &long)] {
+            let mut g = Guide::default();
+            let first = settled(&mut g, a, a.length() - 1.0, &on).unwrap();
+            assert!(first.corner.at.distance(Vec3::new(-349., 2130., 2.0)) < 3.0, "{:?}", first.corner.at);
+            let then = settled(&mut g, b, b.length() - 1.0, &on).unwrap();
+            assert_eq!((then.id, then.corner.at), (first.id, first.corner.at), "the same turn, its arrows left standing");
+            let off = |r: &Route, n: &Next| r.length() - n.corner.turn().left;
+            assert!((off(a, &first) - off(b, &then)).abs() < 1.5, "{} m and then {} m", off(a, &first), off(b, &then));
+            // On through it.
+            let past = (2..60).map(|m| settled(&mut g, b, b.length() - m as f32, &on)).last().unwrap().unwrap();
+            assert!(past.corner.at.distance(Vec3::new(-285., 2134., 2.0)) < 8.0, "{:?}", past.corner.at);
+        }
+    }
+
+    /// The player drives past a turn and the game leads another way back to the same road farther on: an
+    /// exit the old route had before that is forgotten with it (2026-12-29: its arrows stood there, set up
+    /// anew at every look, until the player was as near the goal as it had been).
+    #[test]
+    fn an_exit_of_the_old_route_goes_with_it() {
+        let ramp = [(4.0, 400.0), (14.0, 480.0), (32.0, 560.0), (62.0, 640.0), (102.0, 710.0), (152.0, 770.0), (202.0, 830.0), (802.0, 1550.0)];
+        let round = [(0.0, 200.0), (-180.0, 200.0), (-180.0, 640.0), (62.0, 640.0)];
+        let on_road = roads(&[(&MAIN, 7.0), (&ramp, 3.0), (&round, 6.0)]);
+        let to = |first: &[(f32, f32)]| Route::new(first.iter().chain(&ramp[4..]).map(|&(x, y)| Vec3::new(x, y, 2.0)).collect()).unwrap();
+        let mut old = alloc::vec![(0.0, 200.0), (0.0, 390.0)];
+        old.extend(&ramp[..4]);
+        let (old, new) = (to(&old), to(&round));
+        let mut g = Guide::default();
+        let exit = settled(&mut g, &old, old.length() - 1.0, &on_road).unwrap().corner.at;
+        assert!(exit.x.abs() < 60.0 && (420.0..560.0).contains(&exit.y), "{exit:?}");
+        for look in 0..40 {
+            let Some(n) = g.next_with(&new, new.length() - 1.0, &on_road, &|_| None) else { continue };
+            let (_, off) = new.near(n.corner.at, n.corner.left, 60.0);
+            assert!(off < SAME, "look {look}: a turn at {:?}, {off} m from the route", n.corner.at);
+        }
+        let n = settled(&mut g, &new, new.length() - 1.0, &on_road).unwrap();
+        // (The two before it are on a road alone.)
+        assert!(n.corner.at.distance(Vec3::new(62.0, 640.0, 2.0)) < 12.0, "{:?}", n.corner.at);
     }
 
     fn circle(c: (f32, f32), radius: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
@@ -1262,5 +1345,48 @@ mod tests {
             let r = shape(one, back, apart, on);
             settled(&mut Guide::default(), &r, r.length() - 5.0, &|p| Some(r.near(p, r.length() / 2.0, 1000.0).1 < 4.0));
         }
+    }
+
+    /// The first way out of a roundabout is right after the way in, and what goes on there is the ring, which bends
+    /// away at once: no one direction leads along it, but it is a way to choose all the same (2026-12-29: the game said
+    /// "Turn Right" there, and nothing showed).
+    #[test]
+    fn a_road_that_bends_away_at_once_is_a_way_to_choose() {
+        let route = line(&[(0., 0.), (0., 90.), (4., 97.), (14., 101.), (60., 112.), (160., 135.)]);
+        let own: &[(f32, f32)] = &[(0., 0.), (0., 95.), (10., 100.), (60., 112.), (160., 135.)];
+        // A ring of 18 m to the left.
+        let ring: Vec<(f32, f32)> = (0..=12).map(|i| (i as f32 * 15.0).to_radians()).map(|t| (-18.0 + 18.0 * t.cos(), 95.0 + 18.0 * t.sin())).collect();
+        let first = |on: OnRoad<'_>| settled(&mut Guide::default(), &route, route.length() - 1.0, on);
+        let told = first(&roads(&[(own, 5.0), (&ring, 3.0)])).expect("the way out");
+        assert!(told.corner.degrees < -45.0 && told.corner.at.distance(Vec3::new(2., 95., 10.)) < 10.0, "{:?} {}", told.corner.at, told.corner.degrees);
+        // Without it, and where the ring is only a stub, as a parking place beside the road: the road just bends.
+        assert!(first(&roads(&[(own, 5.0)])).is_none());
+        assert!(first(&roads(&[(own, 5.0), (&ring[..4], 3.0)])).is_none());
+        assert!(first(&roads(&[(own, 5.0), (&[(-8., 95.), (-8., 104.)], 8.0)])).is_none());
+    }
+
+    /// The other half of a divided road is no way to choose where the road bends, on either side of it.
+    #[test]
+    fn a_divided_road_only_bends() {
+        let mut wrong = Vec::new();
+        for (radius, degrees) in [(20.0f32, 45.0f32), (30., 45.), (30., 60.), (45., 60.), (45., 90.), (60., 90.)] {
+            // A road beside the route's, `off` metres to its right (left when less than 0), round the same bend to the left.
+            let road = |off: f32| -> Vec<(f32, f32)> {
+                let r = radius + off;
+                let bend = (0..=12).map(|i| (degrees * i as f32 / 12.0).to_radians()).map(|t| (-radius + r * t.cos(), r * t.sin()));
+                let (s, c) = degrees.to_radians().sin_cos();
+                let end = (-radius + r * c, r * s);
+                core::iter::once((off, -200.0)).chain(bend).chain(core::iter::once((end.0 - 200.0 * s, end.1 + 200.0 * c))).collect()
+            };
+            let route = line(&road(0.0));
+            for off in [10.0f32, 12., 14., 16., 18., 20., 22., -10., -12.] {
+                for half in [4.0, 5.0] {
+                    if radius + off > 4.0 && settled(&mut Guide::default(), &route, route.length() - 60.0, &roads(&[(&road(0.0), half), (&road(off), half)])).is_some() {
+                        wrong.push((radius, degrees, off, half));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:?}", wrong.len());
     }
 }

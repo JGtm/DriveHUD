@@ -232,6 +232,15 @@ site!(
     UI_SCENE_DESTROY, 0x0404_2C90, [0x56 0x48 0x83 0xec 0x30 0x48 0x8b 0x35 0x04 0x7f 0x95 0x05 0x48 0x85 0xf6 0x75 0x06]);
 pub const UI_SCENE_MGR: u32 = 0x0999_ABA0;
 site!(
+    /// The job that moves one UI scene on (2026-12-29): it takes the scene, calls [`UI_SCENE_UPDATE`]
+    /// (its last bytes here) and lets the scene go. A UI pass only queues one such job for each scene
+    /// while it holds the manager's lock; the jobs run after that, side by side on the game's worker
+    /// threads, without it. So that lock keeps nobody away from a movie that is being moved on, and
+    /// ActionScript of the game's own movies is only safe to call in this job.
+    UI_SCENE_JOB, 0x02A8_10D0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x8b 0x39 0x48 0x89 0xce 0x48 0x8b 0x07 0x48 0x89 0xf9 0xff 0x50 0x08 0xc5 0xfa 0x10 0x4e 0x08 0x44 0x8a 0x46 0x0c 0x48 0x89 0xf9 0x45 0x31 0xc9 0xe8 0x87 0xc2 0x88 0x02]);
+/// `void UIScene_Update(scene, f32 seconds, u8 what, u8)`: moves the scene and its movie on.
+pub const UI_SCENE_UPDATE: u32 = 0x0530_D380;
+site!(
     /// `SfMovieComponent* SfMovieComponent_ctor(comp)`: a 208-byte movie component, the thing the
     /// game actually draws. A UI scene only advances and captures its view; each frame the game
     /// draws, in order, the components registered with [`MOVIE_DRAW_REGISTER`].
@@ -920,8 +929,10 @@ pub mod gps {
     pub const MAX_POINTS: i32 = 0x9FF;
     pub const POINTS: usize = 0xA0;
     pub const POINT_SIZE: usize = 16;
-    /// A byte, not 0 while the slot is in use.
+    /// A byte, not 0 while the slot is in use: the kind of its route.
     pub const IN_USE: usize = 0x2_F990;
+    /// The kind of a route through points a script gave, as a race's (2026-12-29).
+    pub const THROUGH_POINTS: u8 = 3;
     /// The hash of the route's colour name ([`COLOR_WAYPOINT`], [`COLOR_OBJECTIVE`] or another).
     pub const COLOR: usize = 0x2_F9B0;
     /// A byte, not 0 while the map shows the route.

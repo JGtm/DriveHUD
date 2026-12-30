@@ -12,6 +12,8 @@ mod hooks;
 pub mod host;
 pub mod input;
 pub mod log;
+mod messages;
+pub mod port;
 pub mod port_map;
 pub mod screen;
 pub mod settings;
@@ -48,8 +50,9 @@ fn worker() {
             }
         }
     }
+    log!("port: {}", port::describe());
     input::start();
-    let play = host::play_folder().unwrap_or_default();
+    let play = port::play_folder().unwrap_or_default();
     host::start(&play);
     let mut said = Instant::now();
     let began = Instant::now();
@@ -106,6 +109,7 @@ extern "system" fn DllMain(module: *mut std::ffi::c_void, reason: u32, _: *mut s
     use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
+        port::note_who_loads();
         // SAFETY: our own module.
         unsafe { DisableThreadLibraryCalls(module) };
         // The thread runs once the loader is done with us; nothing else happens under its lock.

@@ -131,6 +131,42 @@ pub fn door_lock_status(g: &Game<'_>, veh: ScriptHandle) -> Option<i32> {
     Some(unsafe { g.call_by_hash(0xB0DB_962C_3798_02EB, &a, 1) }?.i32())
 }
 
+// 2026-12-28: P, the lamps for doors and tyres, and the power of electric cars. All four read in the game's code.
+
+/// `(entity) -> bool`, `false` when this build has no such command.
+fn entity_to_bool(g: &Game<'_>, hash: u64, e: ScriptHandle) -> bool {
+    let mut a = Args::new();
+    a.handle(e);
+    // SAFETY: both callers pass the one vehicle their command takes.
+    unsafe { g.call_by_hash(hash, &a, 1) }.is_some_and(|r| r.u64() & 0xFF != 0)
+}
+
+/// Whether the vehicle's handbrake is on: its control stands above nothing.
+pub fn handbrake_on(g: &Game<'_>, veh: ScriptHandle) -> bool {
+    entity_to_bool(g, 0x2BDA_CD95_9D42_23F0, veh)
+}
+
+/// Whether any of the vehicle's tyres is burst.
+pub fn tyre_burst(g: &Game<'_>, veh: ScriptHandle) -> bool {
+    entity_to_bool(g, 0xF6EE_A69D_3C3F_C26A, veh)
+}
+
+/// The vehicle's controls by their names' hashes, "throttle" and "brake".
+pub const THROTTLE: u32 = 0xEA01_51DC;
+pub const BRAKE: u32 = 0x0E83_633C;
+
+/// How far one of the vehicle's controls is pressed. `None` when the game does not say.
+pub fn control(g: &Game<'_>, veh: ScriptHandle, name: u32) -> Option<f32> {
+    let mut value = 0.0f32;
+    let mut a = Args::new();
+    a.handle(veh).u64(u64::from(name)).ptr((&raw mut value).cast_const());
+    // SAFETY: (Handle, u64 name, f32* value) -> bool; `value` is there until after the call.
+    let known = unsafe { g.call_by_hash(0x2FB1_02F5_2A8C_C950, &a, 1) }?.u64() & 0xFF != 0;
+    // SAFETY: a plain float of our own, which the game wrote through the pointer above.
+    let value = unsafe { (&raw const value).read_volatile() };
+    (known && value.is_finite()).then_some(value)
+}
+
 // 2026-12-18: first person, the GPS route's colour and the arrows on the road.
 
 /// Whether the game is in first person (IS_FIRST_PERSON_CAMERA_ACTIVE; its three switches are what

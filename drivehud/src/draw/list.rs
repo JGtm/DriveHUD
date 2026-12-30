@@ -37,6 +37,8 @@ pub struct ListMenu {
     pub note: String,
     /// The menu's own keys at the bottom, as keycaps and what each does.
     pub keys: Vec<(String, String)>,
+    /// No rows and no room for them: only what is said, and the keys (while the speedometer is being moved).
+    pub small: bool,
 }
 
 /// Rows a page shows at once (the mod's own count).

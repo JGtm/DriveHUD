@@ -123,6 +123,10 @@ pub mod speedo {
     pub const KEY_HINTS: u32 = 16;
     /// The host shows the speed in mph (Evail Speedometer's Units row), not km/h.
     pub const MPH: u32 = 32;
+    /// The vehicle has stood still for a while with nothing going on ([`look`]'s `parked` applies).
+    pub const PARKED: u32 = 64;
+    /// The gear to show is P (2026-12-28): the engine runs and the car is not going anywhere.
+    pub const IN_PARK: u32 = 128;
 
     /// How the host draws this mod's menu: 0 the Evail menu at the left (the default), 1 the
     /// speedometer's small menu, dark glass above the gauge (Evail Speedometer).
@@ -138,12 +142,25 @@ pub mod speedo {
     pub const RIGHT_MIDDLE: u32 = 2;
     pub const LOWER_LEFT: u32 = 3;
     pub const BESIDE_MAP: u32 = 4;
+    /// Where the player has put it themselves ([`own_place`], 2026-12-29).
+    pub const OWN: u32 = 5;
 
     /// Where and how big the host draws the gauge and the speedometer's menu: `place` one of the
     /// places above, `percent` the size (100 the normal one; the host takes 50 to 200).
     pub fn layout(place: u32, percent: u32) {
         let word = (place & 0xFF) | (percent.min(0xFF) << 8);
         crate::runtime::LAYOUT.update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |w| (w & !0xFFFF) | word);
+    }
+
+    /// Where the player has put the gauge, for [`OWN`]: how far from the left and from the top, each in
+    /// ten-thousandths of the room there is for it. Before [`layout`].
+    pub fn own_place(at: Option<(u32, u32)>) {
+        crate::runtime::OWN_PLACE.store(crate::runtime::place_word(at), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where the player put it just now, once: the host has them move it, the mod keeps the place.
+    pub fn placed() -> Option<(u32, u32)> {
+        crate::runtime::placed()
     }
 
     /// Styles for [`style`] (2026-12-18): the gauge as it was (the default), a small plate with
@@ -162,32 +179,45 @@ pub mod speedo {
         });
     }
 
+    /// How the host shows the gauge (2026-12-28): `background` how much of the glass behind it, in percent (100 all
+    /// of it, as from a mod that does not say), and `parked` how much of the whole gauge goes while
+    /// [`PARKED`] is set (0 none of it).
+    pub fn look(background: u32, parked: u32) {
+        crate::runtime::LOOK.store((100 - background.min(100)) | parked.min(100) << 8, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The vehicle's pitch (nose up positive) and roll (right side down positive) in degrees, for
-    /// the dashboard's and the windshield's horizon; NaN when unknown. Before [`show`].
+    /// the dashboard's and the windshield's horizon and for how far a motorcycle leans; NaN when unknown.
+    /// Before [`show`].
     pub fn attitude(pitch: f32, roll: f32) {
         crate::runtime::publish_attitude(pitch, roll);
     }
 
     /// The dashboard's small meters (2026-12-22), each 0 to 1 and `None` where the vehicle has none:
-    /// the petrol left, how whole the engine is, the nitrous left, and whether that is on. Before
-    /// [`show`].
+    /// the petrol left (an electric car's battery), how whole the engine is, the nitrous left, and whether that is
+    /// on. Before [`show`].
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct Meters {
         pub fuel: Option<f32>,
         pub engine: Option<f32>,
         pub nitrous: Option<f32>,
         pub boosting: bool,
+        /// `fuel` is a battery's.
+        pub electric: bool,
+        /// How hard an electric car's motor pulls, 0 to 1, or below 0 how hard it brakes the car: shown in place of
+        /// the revs. `None` in every other vehicle.
+        pub power: Option<f32>,
     }
 
-    /// Shows them (in the Dashboard style).
+    /// Shows them (in every style but Minimal; the nitrous not in Standard).
     pub fn meters(m: Meters) {
         crate::runtime::publish_meters(m);
     }
 
-    /// Whether another mod lays arrows on the road along the route to the player's own mark now
-    /// (x3GPS with its arrows on): the host tells.
-    pub fn arrows_elsewhere() -> bool {
-        crate::runtime::arrows_elsewhere()
+    /// Whether another mod lays arrows on the road now, along the route to the player's own mark or along a
+    /// `mission`'s (x3GPS with its arrows on, those from its v0.3.3): the host tells.
+    pub fn arrows_elsewhere(mission: bool) -> bool {
+        crate::runtime::arrows_elsewhere(mission)
     }
 
     /// Where the host cannot see what the game shows in the gauge's corner (a 4K picture), it asks the
@@ -408,6 +438,12 @@ macro_rules! register {
         #[unsafe(no_mangle)]
         pub extern "C" fn zrox_host_store(read: $crate::storage::HostRead, write: $crate::storage::HostWrite, chose: $crate::storage::HostChose) {
             $crate::storage::host_store(read, write, chose);
+        }
+
+        /// The host has the game's jobs for its movies call the mod (`zrox::scaleform::movie_job`).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn zrox_movie_job(goes_on: usize) -> usize {
+            $crate::scaleform::movie_job(goes_on)
         }
 
         /// Stops this copy of the mod for good, before a hot-reload host replaces it with a rebuilt

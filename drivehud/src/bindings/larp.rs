@@ -72,28 +72,28 @@ const SECOND: [(&str, &[&str], &str); 5] = [
 ];
 
 /// The files the keys come from, those that are there: `lmb.toml` alone, or `bindings.ini` and
-/// `controls.ini`. `None`: the program isn't larp.
+/// `controls.ini`. `None`: the port keeps its keys as vodka does.
 pub fn files() -> Option<Vec<PathBuf>> {
-    let exe = std::env::current_exe().ok()?;
-    if !exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("larp")) {
+    if !crate::port::own().larp_keys {
         return None;
     }
+    let exe = std::env::current_exe().ok()?;
     if let Some(toml) = config() {
         return Some(vec![toml]);
     }
     let bin = exe.parent()?;
-    let data = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let data = crate::port::switch_os("DATA_DIR").map(PathBuf::from);
     let find = |vars: &[&str], name: &str| {
-        let named = vars.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let named = vars.iter().filter_map(|v| crate::port::switch_os(v)).map(PathBuf::from);
         let beside = [bin.parent(), Some(bin), data.as_deref()].into_iter().flatten().map(|d| d.join(name));
         named.chain(beside).find(|p| p.is_file())
     };
-    Some([find(&["LARP_BINDINGS_INI", "LARP_MNK_BINDINGS"], "bindings.ini"), find(&["LARP_CONTROLS_INI"], "controls.ini")].into_iter().flatten().collect())
+    Some([find(&["BINDINGS_INI", "MNK_BINDINGS"], "bindings.ini"), find(&["CONTROLS_INI"], "controls.ini")].into_iter().flatten().collect())
 }
 
 /// The `lmb.toml` this program was started with.
 pub fn config() -> Option<PathBuf> {
-    named_config(std::env::args_os().skip(1), std::env::var_os("LARP_CONFIG"))
+    named_config(std::env::args_os().skip(1), crate::port::switch_os("CONFIG"))
 }
 
 /// The `lmb.toml` the program was started with: `--config FILE`, or `LARP_CONFIG`.
@@ -120,7 +120,7 @@ pub fn read(files: &[(PathBuf, String)]) -> Bindings {
 }
 
 fn named_bindings(path: &Path) -> bool {
-    ["LARP_BINDINGS_INI", "LARP_MNK_BINDINGS"].iter().any(|v| std::env::var_os(v).is_some_and(|p| Path::new(&p) == path))
+    ["BINDINGS_INI", "MNK_BINDINGS"].iter().any(|v| crate::port::switch_os(v).is_some_and(|p| Path::new(&p) == path))
 }
 
 /// `name = value` lines, the names in small letters; comments and `@ ACTION` taken off.

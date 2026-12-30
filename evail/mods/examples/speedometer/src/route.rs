@@ -1,6 +1,6 @@
 //! The GPS route (2026-12-18), as the map has it: directions above the gauge (Route in HUD), and in
-//! the world (Route in world) a row of big arrows at the next turn, as in the game's own races, with a
-//! pin up in the air at the goal. Both are made of the game's own race chevrons, in the route's own
+//! the world (Route in world) a row of big arrows at the next turn, as in the game's own races (or only
+//! three of them, or one: Arrows), with a pin up in the air at the goal. Both are made of the game's own race chevrons, in the route's own
 //! colour on the map. Which turn is the next one, the directions and the arrows have from the same
 //! place (`zrox::guide`): only where there is a way to choose, exits too, and one turn at a time. A
 //! row stands still; it comes up the earlier the faster the player drives, and stays until they are
@@ -26,6 +26,8 @@ const EVERY_MS: u64 = 100;
 const SIGN: f32 = 2.2;
 const SIGN_FAST: f32 = 0.4;
 const SIGN_UP: f32 = 0.91;
+/// How much taller one alone is, so that it shows above the cars in front.
+const SIGN_ALONE: f32 = 1.5;
 /// Arrows for a player who faces another way: only below this speed (m/s), and only when that has
 /// gone on for this long, ms.
 const LEAD_SPEED: f32 = 6.0;
@@ -78,10 +80,12 @@ struct Row {
 }
 
 impl Row {
-    /// `from`: where on the way to the turn the arrows are to stand apart for the player.
-    fn new(id: u32, corner: Corner, color: u32, speed: f32, from: Vec3) -> Row {
+    /// `from`: where on the way to the turn the arrows are to stand apart for the player. `count`: how
+    /// many of them, 0 for the whole row.
+    fn new(id: u32, corner: Corner, color: u32, speed: f32, from: Vec3, count: usize) -> Row {
         let size = SIGN * (1.0 + SIGN_FAST * (speed / 45.0).min(1.0));
-        let signs = route::spread(&corner.signs, from, size);
+        let signs = route::fewer(route::spread(&corner.signs, from, size), from, corner.at, count);
+        let size = if count == 1 { size * SIGN_ALONE } else { size };
         let signs = signs.iter().map(|s| Sign { at: s.at, heading: s.heading, ground: None, marker: None, seen: false }).collect();
         Row { id, corner, color, size, signs }
     }
@@ -176,6 +180,8 @@ pub struct State {
     wait_until: u64,
     /// x3GPS's arrows show the way.
     theirs: bool,
+    /// How many arrows stand at a turn, 0 for the whole row.
+    count: usize,
 }
 
 impl State {
@@ -260,7 +266,7 @@ impl State {
         }
         if let Some(n) = wanted.filter(|_| self.row.is_none()) {
             let c = &n.corner;
-            let row = Row::new(n.id, c.clone(), color, drive.speed, r.at(c.left + route::SIGN_EYE));
+            let row = Row::new(n.id, c.clone(), color, drive.speed, r.at(c.left + route::SIGN_EYE), self.count);
             zrox::log!(
                 "route: arrows at {:.0}, {:.0}: {:.0} degrees, {:.0} m ahead at {:.0} km/h, {} of them",
                 c.at.x,
@@ -346,7 +352,7 @@ impl State {
         if c.signs.len() < 6 {
             return None;
         }
-        self.lead = Some(Lead { row: Row::new(0, c, color, 0.0, drive.me), on });
+        self.lead = Some(Lead { row: Row::new(0, c, color, 0.0, drive.me, self.count), on });
         Some(on)
     }
 
@@ -430,9 +436,9 @@ fn remove(g: &Game<'_>, owner: Option<Script<'_>>, markers: impl Iterator<Item =
     }
 }
 
-/// One look at the route: `hud` the directions above the gauge, `world` the arrows and the pin.
-/// Before the gauge's own step.
-pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: bool, world: bool) {
+/// One look at the route: `hud` the directions above the gauge, `world` the arrows (`count` of them at
+/// a turn, 0 for the whole row) and the pin. Before the gauge's own step.
+pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: bool, world: bool, count: usize) {
     let now = g.now_ms();
     if now < s.last_ms + EVERY_MS {
         return;
@@ -458,7 +464,7 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
         }
         return;
     };
-    let (slot, color, near) = (found.slot, found.color, found.player_at);
+    let (slot, color, near, through) = (found.slot, found.color, found.player_at, found.through);
     let points = found.points.len();
     let Some(r) = Route::new(found.points) else {
         speedo::directions(None);
@@ -497,11 +503,21 @@ pub fn step(g: &Game<'_>, s: &mut State, gauge: &mut crate::gauge::State, hud: b
         return;
     }
     // x3GPS lays the game's arrows along the way to the player's own mark: they are the arrows
-    // there, and the pin is ours (2026-12-22). Two rows of them would fight for the game's few.
-    let theirs = slot == 0 && speedo::arrows_elsewhere();
+    // there, and the pin is ours (2026-12-22). Two rows of them would fight for the game's few. From its v0.3.3
+    // along a mission's route too, but not along a race's (2026-12-29).
+    let theirs = match slot {
+        0 => speedo::arrows_elsewhere(false),
+        1 => !through && speedo::arrows_elsewhere(true),
+        _ => false,
+    };
     if theirs != s.theirs {
         s.theirs = theirs;
         zrox::log!("route: the arrows on the road are {}", if theirs { "x3GPS's here" } else { "DriveHUD's" });
+    }
+    if s.count != count {
+        // Put up again as they are to be now.
+        s.count = count;
+        s.clear_rows(g);
     }
     if theirs {
         s.clear_rows(g);

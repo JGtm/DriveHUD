@@ -19,7 +19,7 @@ use windows::core::s;
 use super::gpu::{Gpu as Host, transition};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=24, b0), SRV(t0), DescriptorTable(SRV(t1)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=26, b0), SRV(t0), DescriptorTable(SRV(t1)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Set : register(b0) {
     uint left; uint top; uint pitch; uint glass_at;
     uint wide; uint high; uint linear_light; uint pq;
@@ -27,6 +27,7 @@ cbuffer Set : register(b0) {
     float3 road; float paper_white;
     float3 land; float day;
     float fade; float whole; float scale; float block;
+    float clear; float parked;
 };
 ByteAddressBuffer picture : register(t0);
 Texture2D<float4> behind : register(t1);
@@ -124,7 +125,22 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         }
         c = lerp(c, sum / all_of, soft);
     }
-    if (g.x > 0.0) {
+    // With little glass behind it, a soft shadow round what is painted there: it reads on a bright road too.
+    if (g.x > 0.0 && clear > 0.0) {
+        float near = 0;
+        float all_of = 0;
+        for (int y = -3; y <= 3; y++) {
+            for (int x = -3; x <= 3; x++) {
+                float w = exp(-0.16 * float(x * x + y * y));
+                near += painted(p + int2(round(float2(x, y) * 1.7 * scale))).a * w;
+                all_of += w;
+            }
+        }
+        float shadow = saturate(2.6 * near / all_of) * 0.72 * smoothstep(0.25, 0.8, clear) * g.x;
+        c += float4(float3(10, 12, 18) / 255.0, 1.0) * shadow * (1.0 - c.a);
+    }
+    float solid = g.x * (1.0 - clear);
+    if (solid > 0.0) {
         float3 blurred = 0;
         float all_of = 0;
         for (int y = -3; y <= 3; y++) {
@@ -135,14 +151,18 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 all_of += w;
             }
         }
-        float3 glass = lerp(lerp(road, land, g.y), blurred / all_of, 0.46);
+        blurred /= all_of;
+        // The day's dark ink needs the day's light glass: over something dark, as a black car, none of it is left out.
+        float dim = day * (1.0 - smoothstep(0.2, 0.5, dot(blurred, float3(0.2126, 0.7152, 0.0722))));
+        solid = lerp(solid, g.x, dim);
+        float3 glass = lerp(lerp(road, land, g.y), blurred, 0.46);
         glass += (1.0 - glass) * 0.22 * g.z;
         // Half a step of noise, so that the soft picture shows no steps.
         glass += (frac(52.9829189 * frac(dot(floor(at.xy), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
-        c += float4(saturate(glass), 1.0) * g.x * (1.0 - c.a);
+        c += float4(saturate(glass), 1.0) * solid * (1.0 - c.a);
     }
     float gone = smoothstep(lerp(0.05, -0.9, whole), lerp(0.85, 0.0, whole), across) * lerp(0.94, 1.0, whole) * fade;
-    float a = c.a * (1.0 - gone);
+    float a = c.a * (1.0 - gone) * (1.0 - parked);
     return float4(stored(saturate(c.rgb / max(c.a, 1e-4))), a);
 }
 "#;
@@ -360,12 +380,15 @@ fn around(out: [u32; 2], at: [u32; 2], size: [u32; 2], margin: u32) -> [u32; 4] 
 
 /// How a picture is drawn: how far it is faded toward its right side (0 not, 1 as far as it goes),
 /// how much of it that takes (0 the right side, 1 all of it), and how much of the day's colours it
-/// has (0 the night's).
+/// has (0 the night's). `clear`: how much of the glass is left out (0 none, 1 all); `parked`: how much of
+/// all of it is gone for a parked vehicle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Drawn {
     pub fade: f32,
     pub all: f32,
     pub day: f32,
+    pub clear: f32,
+    pub parked: f32,
 }
 
 /// The picture of [`draw`]: rows of RGBA `pitch` bytes apart, and behind them as many of its glass
@@ -422,6 +445,7 @@ pub(super) fn draw(
             road[0], road[1], road[2], super::paper_white().to_bits(),
             land[0], land[1], land[2], how.day.to_bits(),
             how.fade.to_bits(), how.all.to_bits(), k.to_bits(), block.to_bits(),
+            how.clear.to_bits(), how.parked.to_bits(),
         ]
     };
     let head = [at[0], at[1], picture.pitch, picture.pitch * ph, pw.max(1), ph.max(1), linear, pq];

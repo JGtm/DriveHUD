@@ -547,6 +547,8 @@ pub struct GpsRoute {
     pub color: u32,
     /// The map shows it.
     pub on_map: bool,
+    /// It goes through points a script gave (a race's).
+    pub through: bool,
     /// The point the player is at, if the game says.
     pub player_at: Option<usize>,
     /// From the start to the goal.
@@ -585,6 +587,7 @@ pub fn gps_route() -> Option<GpsRoute> {
             slot,
             color: rd::<u32>(s + gps::COLOR),
             on_map: rd::<u8>(s + gps::ON_MAP) != 0,
+            through: rd::<u8>(s + gps::IN_USE) == gps::THROUGH_POINTS,
             player_at: (0..count).contains(&at).then_some(at as usize),
             points,
         })
@@ -793,7 +796,8 @@ pub unsafe fn vehicle_drivetrain(veh: usize) -> Option<(i32, f32, f32)> {
 }
 
 /// How many forward gears the vehicle's gearbox has (the i32 at 0xE8 of the transmission component:
-/// 6 in a Jetta, 2 in a Neon, 1 in the electric Raiden and Vivanite; seen 2026-12-23, issue 13).
+/// 6 in a Jetta, 2 in the electric Neon, 1 in the electric Raiden and in the Vivanite; seen 2026-12-23,
+/// issue 13).
 /// `None` for a vehicle without a gearbox.
 ///
 /// # Safety
@@ -806,6 +810,22 @@ pub unsafe fn vehicle_forward_gears(veh: usize) -> Option<i32> {
     }
     let gears = rd::<i32>(gearbox + 0xE8);
     (1..=12).contains(&gears).then_some(gears)
+}
+
+/// The mark the game keeps on its electric cars: bit 19 of the flags at 0x10 of the engine component. It sets the
+/// bit from the model's own tags, and a command for the game's scripts asks for it (read in the code 2026-12-28).
+/// Set in the Raiden and the Neon, clear in the Jetta and the Vivanite. That it stands for "electric" is taken from
+/// those four, so do not go by it alone.
+///
+/// # Safety
+/// `veh` must be a live `CVehicle`.
+pub unsafe fn vehicle_electric_mark(veh: usize) -> Option<bool> {
+    let cols = vehicle_component_slots(veh)?;
+    let (engine, size) = vehicle_component(veh, 0x12, cols)?;
+    if size < 0x14 {
+        return None;
+    }
+    Some(rd::<u32>(engine + 0x10) & 1 << 19 != 0)
 }
 
 /// What a vehicle carries in its engine component ([`vehicle_stores`]).

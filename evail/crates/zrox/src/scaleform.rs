@@ -19,12 +19,55 @@
 //!
 //! Paths start at the movie's root: `"root.myFunction"`, `"root.label.text"`. Movies are AS3.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use zrox_rt::link;
 use zrox_rt::ui;
 
 use crate::{Error, Game, Result};
 
-pub use zrox_rt::ui::{Arg as MovieArg, GameMovie, Out as MovieValue};
+pub use zrox_rt::ui::{Arg as MovieArg, GameMovie, JobMovie, Out as MovieValue};
+
+/// Where the game's job for a scene goes on to (0: the host has not put the mod in), and what the mod
+/// does there.
+static JOB_GOES_ON: AtomicUsize = AtomicUsize::new(0);
+static JOB_ASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The host has the game's jobs for its movies call the mod (the exported `zrox_movie_job`), in place of
+/// `goes_on`, which it calls first. Returns what the job is to call.
+pub fn movie_job(goes_on: usize) -> usize {
+    JOB_GOES_ON.store(goes_on, Ordering::Release);
+    in_movie_job as extern "C" fn(usize, f32, usize, usize) as usize
+}
+
+/// Whether the host has.
+pub fn movie_jobs() -> bool {
+    JOB_GOES_ON.load(Ordering::Acquire) != 0
+}
+
+/// Has `f` called with the view of each movie the game has just moved on, on the game's thread for it:
+/// the place to ask the movie something ([`JobMovie::of`]). Several of them run at once.
+pub fn on_movie_job(f: fn(usize)) {
+    JOB_ASKS.store(f as usize, Ordering::Release);
+}
+
+/// In place of the game's `UIScene_Update(scene, seconds, what, _)` in its job for the scene.
+extern "C" fn in_movie_job(scene: usize, seconds: f32, what: usize, more: usize) {
+    let goes_on = JOB_GOES_ON.load(Ordering::Acquire);
+    if goes_on != 0 {
+        // SAFETY: the game's function (or another mod's in its place), with what the job gave.
+        let f: extern "C" fn(usize, f32, usize, usize) = unsafe { core::mem::transmute(goes_on) };
+        f(scene, seconds, what, more);
+    }
+    let asks = JOB_ASKS.load(Ordering::Acquire);
+    if asks != 0 && scene != 0 {
+        // SAFETY: stored by `on_movie_job`; the job holds the scene until this returns.
+        unsafe {
+            let f: fn(usize) = core::mem::transmute(asks);
+            f(JobMovie::view(scene));
+        }
+    }
+}
 
 /// A movie loaded into the game's UI. Keep it across actions; every call takes the action's
 /// [`Game`], so it only ever runs inside the hook. Dropping it leaves the movie loaded (and on

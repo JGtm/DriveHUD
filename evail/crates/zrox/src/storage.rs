@@ -5,7 +5,7 @@
 //!
 //! * `settings.toml`: settings the mod saved ([`Game::settings`]). Read when the game starts, on top
 //!   of the embedded settings and `zrox.toml`, so a saved value wins (and a player can edit it).
-//! * `store.txt`: the mod's key-value store ([`Game::store`]), saved about a second after a change.
+//! * `store.txt`: the mod's key-value store ([`Game::store`]), saved right after a change.
 //! * anything else the mod ships or writes ([`Game::read_mod_file`], [`Game::write_mod_file`],
 //!   [`Game::mod_files`]).
 //!
@@ -27,8 +27,10 @@ pub const SETTINGS_FILE: &str = "settings.toml";
 /// The store file in the mod's folder.
 pub const STORE_FILE: &str = "store.txt";
 const STORE_HEADER: &str = "# Z-ROX store 1";
-/// A changed store is saved this long after the last change.
-pub const STORE_SAVE_DELAY_MS: u64 = 1000;
+/// A changed store is saved this long after the last change: soon, as the player may quit the game right after.
+pub const STORE_SAVE_DELAY_MS: u64 = 300;
+/// One that could not be saved (another program had the file open) is tried again after so long.
+const STORE_RETRY_MS: u64 = 5000;
 /// The largest file [`Game::read_mod_file`] reads.
 pub const MAX_FILE: usize = 16 << 20;
 
@@ -123,6 +125,8 @@ pub(crate) struct Storage {
     store: Option<StoreData>,
     /// When the store last changed while unsaved.
     store_dirty_at: Option<u64>,
+    /// The last save failed (said once).
+    store_failed: bool,
 }
 
 impl Storage {
@@ -133,16 +137,23 @@ impl Storage {
             saved,
             store: None,
             store_dirty_at: None,
+            store_failed: false,
         }
     }
 
     /// Saves a changed store once it has been quiet for [`STORE_SAVE_DELAY_MS`].
     pub(crate) fn service(&mut self, now: u64) {
         if self.store_dirty_at.is_some_and(|t| now.saturating_sub(t) >= STORE_SAVE_DELAY_MS) {
-            if let Err(e) = self.save_store() {
-                crate::log!("store: {e}");
-            }
             self.store_dirty_at = None;
+            if let Err(e) = self.save_store() {
+                if !self.store_failed {
+                    crate::log!("store: {e}; trying again");
+                }
+                self.store_failed = true;
+                self.store_dirty_at = Some(now + STORE_RETRY_MS);
+            } else {
+                self.store_failed = false;
+            }
         }
     }
 

@@ -2,20 +2,20 @@
 //!
 //! The game has two sizes of it (Settings, UI, Minimap Size), and the ports lay the HUD out in their own
 //! ways on wide screens, so the place beside it is measured: ActionScript's `hitTestPoint` tells whether a
-//! point is on something (as in `corner`). The "minimap" movies answer no everywhere; one of the "hud" ones has
+//! point is on something (as in `corner`; `hud` asks it where that is safe). The "minimap" movies answer no everywhere; one of the "hud" ones has
 //! the minimap's field, exactly as wide as it is in both sizes, and just as wide while the minimap is turned off
 //! (seen 2026-12-28). The edge is looked for by halves, one line at a time, only while the speedometer stands
 //! there. Of three lines the shortest counts, should something stick out over it.
 
 extern crate alloc;
 
-use zrox::{Game, GameMovie, MovieArg, MovieValue};
+use zrox::Game;
+
+use crate::hud::{self, Ask};
 
 /// Between two readings, and until the edge is known.
 const EVERY_MS: u64 = 250;
 const FIRST_MS: u64 = 60;
-/// How long a stage's size is taken for granted.
-const STAGES_MS: u64 = 3000;
 /// The lines asked about, in parts of the height: all of them cross the smallest minimap.
 const LINES: [f32; 3] = [0.95, 0.93, 0.91];
 /// Two places from the left, in parts of the height: always on the minimap, and always right of it.
@@ -26,7 +26,7 @@ const FINE: f32 = 0.001;
 const MARK: f32 = 0.02;
 
 /// Where the edge is on one line.
-fn edge(hit: &mut impl FnMut(f32) -> bool, known: Option<f32>) -> Option<f32> {
+pub fn edge(hit: &mut impl FnMut(f32) -> bool, known: Option<f32>) -> Option<f32> {
     if let Some(k) = known.filter(|k| *k - MARK > ON && *k + MARK < OFF) {
         if hit(k - 2.0 * FINE) && !hit(k + 2.0 * FINE) {
             return Some(k);
@@ -80,67 +80,35 @@ pub struct State {
     lines: Lines,
     /// How wide the HUD that was measured is, in parts of its height.
     wide: f32,
-    /// The HUD's movies met and the size of their stage, until when.
-    stages: alloc::vec::Vec<(usize, [f32; 2])>,
-    until: u64,
+    /// The question the HUD has not answered yet.
+    asked: Option<u32>,
 }
 
-fn number(v: zrox::Result<MovieValue>) -> f32 {
-    match v {
-        Ok(MovieValue::Num(n)) => n as f32,
-        Ok(MovieValue::Int(n)) => n as f32,
-        Ok(MovieValue::UInt(n)) => n as f32,
-        _ => 0.0,
-    }
-}
-
-fn stage(g: &Game<'_>, s: &mut State, m: &GameMovie) -> Option<[f32; 2]> {
-    if let Some((_, size)) = s.stages.iter().find(|(c, _)| *c == m.component) {
-        return Some(*size);
-    }
-    let size = ["root.stage.stageWidth", "root.stage.stageHeight"].map(|p| number(g.game_movie_get(m, p)));
-    if !size.iter().all(|n| *n > 0.0) {
-        return None;
-    }
-    s.stages.push((m.component, size));
-    Some(size)
-}
-
-/// One reading, when it is time for one and the speedometer stands beside the minimap.
+/// One reading, when it is time for one and the speedometer stands beside the minimap: the HUD is asked, and
+/// its answer read at one of the next calls.
 pub fn step(g: &Game<'_>, s: &mut State, beside: bool) {
     let now = g.now_ms();
-    if !beside || now < s.next {
+    if !beside {
+        return;
+    }
+    if let Some(number) = s.asked {
+        let Some(said) = hud::answers(g, number) else { return };
+        s.asked = None;
+        let found = said.first();
+        if let Some(f) = found.filter(|f| (s.wide - f.wide).abs() > FINE) {
+            // Another screen, or the HUD laid out anew.
+            (s.wide, s.lines) = (f.wide, Lines::default());
+        } else if let Some(right) = s.lines.take(found.map(|f| f.at)) {
+            zrox::log!("speedometer: the minimap ends at {:.4} of the HUD's height, the HUD {:.4} wide", right, s.wide);
+            zrox::speedo::minimap(right, s.wide);
+        }
+    }
+    if now < s.next {
         return;
     }
     s.next = now + if s.lines.told.is_some() { EVERY_MS } else { FIRST_MS };
-    if g.pause_menu_shown() {
-        return;
-    }
-    if now >= s.until {
-        s.until = now + STAGES_MS;
-        s.stages.clear();
-    }
-    let (y, known) = (LINES[s.lines.line], s.lines.told);
-    let mut found = None;
-    for m in g.game_movies().iter().filter(|m| m.name == "hud") {
-        let Some([w, h]) = stage(g, s, m) else { continue };
-        let mut hit = |x: f32| {
-            let at = [MovieArg::Num((x * h).into()), MovieArg::Num((y * h).into()), MovieArg::Bool(true)];
-            matches!(g.game_movie_call(m, "root.hitTestPoint", &at, None), Ok(MovieValue::Bool(true)))
-        };
-        if let Some(right) = edge(&mut hit, known) {
-            found = Some(right);
-            if (s.wide - w / h).abs() > FINE {
-                // Another screen, or the HUD laid out anew.
-                (s.wide, s.lines) = (w / h, Lines::default());
-                return;
-            }
-            break;
-        }
-    }
-    if let Some(right) = s.lines.take(found) {
-        zrox::log!("speedometer: the minimap ends at {:.4} of the HUD's height, the HUD {:.4} wide", right, s.wide);
-        zrox::speedo::minimap(right, s.wide);
+    if !g.pause_menu_shown() {
+        s.asked = hud::ask(g, Ask::MapEdge { y: LINES[s.lines.line], known: s.lines.told });
     }
 }
 

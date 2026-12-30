@@ -3,20 +3,24 @@
 //! vodka reads the keyboard with `GetAsyncKeyState`, the mouse with `GetRawInputData` and the pads
 //! with `SDL3.dll` (else `XInputGetState`). DriveHUD puts its own functions in vodka.exe's import
 //! slots for the first, second and fourth (calling what was there before: another mod's hook or
-//! Windows), and in SDL3.dll's own table for SDL's two read functions. While its menu is open the game gets
+//! Windows), and in SDL's two read functions themselves. While its menu is open the game gets
 //! no keys, no mouse and pads at rest; while it is closed, only the keys that run rows, and what
 //! was held as the menu closed, are kept from it.
 //!
 //! Another mod may take the same slots after DriveHUD. One that calls on through what was there is
-//! left alone; one that calls Windows itself (ViceX) leaves DriveHUD out, and the game would get the
-//! keys DriveHUD's menu is steered with: DriveHUD then goes in front of it (`Through`).
+//! left alone, also when it goes past DriveHUD for a while (the emote wheel of VI-Emotes and FortVIemote,
+//! as long as it is open); one that always calls Windows itself (ViceX) leaves DriveHUD out, and the game
+//! would get the keys DriveHUD's menu is steered with: DriveHUD then goes in front of it (`Through`).
 //!
 //! DriveHUD itself reads the keys through what was in the slot before (so a menu of another mod
 //! that keeps keys from the game keeps them from DriveHUD too), and the pads with XInput and from
 //! what SDL answers vodka.
 //!
 //! larp-more-better reads the same ones; its `XInputGetState` is a delay import (`delay_slot`). Since
-//! its v0.9.0 the exe is the game itself, and `larp_runtime.dll` reads them (`reader`).
+//! its v0.9.0 the exe is the game itself, and `larp_runtime.dll` reads them (`reader`); so it is with the
+//! native renderers of other ports ([`crate::port`]). What comes as messages is in [`crate::messages`].
+//!
+//! Vodka Continued and Coroq also take the mouse many reports at a time, with `GetRawInputBuffer`.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -67,11 +71,17 @@ struct Through {
     /// As `look` last saw `calls`, and since when (0: DriveHUD stands in the slot).
     seen: AtomicU32,
     since: AtomicU64,
+    /// Functions of other mods in the slot that lead on to DriveHUD: they did when they were asked.
+    lead_here: [AtomicUsize; Through::TIMES],
+    /// The one of which the log tells that DriveHUD leaves the slot to it.
+    left_to: AtomicUsize,
 }
 
 thread_local! {
     /// How many calls of each `Through` this thread is in.
-    static DEPTH: [Cell<usize>; 3] = const { [const { Cell::new(0) }; 3] };
+    static DEPTH: [Cell<usize>; 4] = const { [const { Cell::new(0) }; 4] };
+    /// How many calls of each came to DriveHUD on this thread, its own among them.
+    static CAME: [Cell<u32>; 4] = const { [const { Cell::new(0) }; 4] };
 }
 
 /// One call of a `Through` that is under way on this thread.
@@ -99,6 +109,8 @@ impl Through {
             calls: AtomicU32::new(0),
             seen: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            lead_here: [const { AtomicUsize::new(0) }; Self::TIMES],
+            left_to: AtomicUsize::new(0),
         }
     }
 
@@ -110,6 +122,7 @@ impl Through {
     /// A call has come to DriveHUD's detour. One that DriveHUD made itself, by way of another mod, does
     /// not count: it says nothing about where the port's calls go.
     fn heard(&self) {
+        CAME.with(|c| c[self.index].set(c[self.index].get().wrapping_add(1)));
         if self.depth() == 0 {
             self.calls.fetch_add(1, Ordering::Relaxed);
         }
@@ -145,9 +158,32 @@ impl Through {
         true
     }
 
+    /// Whether `other`, another mod's function in the slot, leads on to DriveHUD: now, or when it was
+    /// asked before. `ask` calls it with something that changes nothing.
+    fn leads_here(&self, other: usize, ask: unsafe fn(usize)) -> bool {
+        if self.lead_here.iter().any(|f| f.load(Ordering::Relaxed) == other) {
+            return true;
+        }
+        let came = || CAME.with(|c| c[self.index].get());
+        let before = came();
+        // SAFETY: the port's slot held it just now, for the port to call.
+        unsafe { ask(other) };
+        if came() == before {
+            return false;
+        }
+        if let Some(free) = self.lead_here.iter().find(|f| f.load(Ordering::Relaxed) == 0) {
+            free.store(other, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Looks whether calls still come here, at `now` (ms), and goes in front of another function that
-    /// leaves DriveHUD out. Called at each poll.
-    fn look(&self, detour: usize, now: u64) {
+    /// leaves DriveHUD out. Called at each poll, on one thread.
+    ///
+    /// That no call comes is no sign by itself: the port may ask for nothing (it still loads, its window is
+    /// behind). And one that leads here most of the time has its reasons when it does not: in front of the
+    /// emote wheel's, DriveHUD kept the keys and the mouse from the game while the wheel was open (issue 25).
+    fn look(&self, detour: usize, now: u64, ask: unsafe fn(usize)) {
         let slot = self.slot.load(Ordering::Acquire);
         if slot == 0 {
             return;
@@ -161,11 +197,20 @@ impl Through {
         let calls = self.calls.load(Ordering::Relaxed);
         let since = self.since.load(Ordering::Relaxed);
         if since == 0 || calls != self.seen.load(Ordering::Relaxed) {
+            // Asked as soon as it is seen: later it may be going past DriveHUD.
+            self.leads_here(there, ask);
             self.seen.store(calls, Ordering::Relaxed);
             self.since.store(now.max(1), Ordering::Relaxed);
             return;
         }
-        if now.saturating_sub(since) < Self::LEFT_OUT_MS {
+        if now.saturating_sub(since) < Self::LEFT_OUT_MS || self.left_to.load(Ordering::Relaxed) == there || self.leads_here(there, ask) {
+            return;
+        }
+        // One that is back in the slot each time DriveHUD went in front of it will be again.
+        let times = self.times.load(Ordering::Acquire);
+        if self.kept[..times].iter().filter(|k| k.load(Ordering::Acquire) == there).count() >= 2 {
+            self.left_to.store(there, Ordering::Relaxed);
+            crate::log!("input: another mod keeps taking {} back: DriveHUD leaves it to that one", self.name);
             return;
         }
         // SAFETY: as above.
@@ -178,6 +223,7 @@ impl Through {
 static GET_ASYNC: Through = Through::new("GetAsyncKeyState", 0);
 static GET_RAW: Through = Through::new("GetRawInputData", 1);
 static XINPUT_GET: Through = Through::new("XInputGetState", 2);
+static GET_RAW_MANY: Through = Through::new("GetRawInputBuffer", 3);
 /// What SDL's functions were before ours.
 static SDL_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static SDL_AXIS: AtomicUsize = AtomicUsize::new(0);
@@ -187,6 +233,9 @@ static SDL_AXIS: AtomicUsize = AtomicUsize::new(0);
 static SDL_HELD_AT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static SDL_LEFT_Y: AtomicI32 = AtomicI32::new(0);
 static SDL_LEFT_Y_AT: AtomicU64 = AtomicU64::new(0);
+/// And to the side, right positive (2026-12-29: for moving the speedometer).
+static SDL_LEFT_X: AtomicI32 = AtomicI32::new(0);
+static SDL_LEFT_X_AT: AtomicU64 = AtomicU64::new(0);
 
 fn ms() -> u64 {
     static FROM: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -205,9 +254,12 @@ pub fn keep(all: bool, keys: &[u8], pad: u32) {
     }
     PAD_KEPT.store(pad, Ordering::Relaxed);
     ALL_KEPT.store(all, Ordering::Release);
+    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::messages::step(all, *NATIVE.get_or_init(crate::port::native));
 }
 
-fn key_kept(vk: i32) -> bool {
+/// Whether the game is not to get the key `vk`.
+pub fn key_kept(vk: i32) -> bool {
     if ALL_KEPT.load(Ordering::Acquire) {
         return true;
     }
@@ -242,21 +294,67 @@ unsafe extern "system" fn get_raw_input_data(h: *mut c_void, command: u32, data:
     let (f, _within) = GET_RAW.on();
     // SAFETY: the function that was in the slot, with what it was given.
     let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32>(f)(h, command, data, size, header) };
-    const RID_INPUT: u32 = 0x1000_0003;
-    if ALL_KEPT.load(Ordering::Acquire) && command == RID_INPUT && !data.is_null() && r != u32::MAX && r as usize >= 48 {
-        // RAWINPUTHEADER (24 bytes: type, size, device, wParam), then RAWMOUSE: flags (2), 2 of
-        // padding, button flags (2), button data (2), raw buttons (4), x (4), y (4).
+    if ALL_KEPT.load(Ordering::Acquire) && command == RID_INPUT && !data.is_null() && r != u32::MAX && r as usize >= RAW_MOUSE {
         // SAFETY: a filled RAWINPUT of at least that size.
-        unsafe {
-            let b = data.cast::<u8>();
-            if b.cast::<u32>().read_unaligned() == 0 {
-                b.add(28).cast::<u16>().write_unaligned(0);
-                b.add(30).cast::<u16>().write_unaligned(0);
-                b.add(32).cast::<u32>().write_unaligned(0);
-                b.add(36).cast::<i32>().write_unaligned(0);
-                b.add(40).cast::<i32>().write_unaligned(0);
-            }
+        unsafe { still_mouse(data.cast()) };
+    }
+    r
+}
+
+/// GetRawInputData's command for the report itself.
+const RID_INPUT: u32 = 0x1000_0003;
+/// The bytes of a RAWINPUT's header, and of one with a mouse in it.
+const RAW_HEADER: u32 = 24;
+const RAW_MOUSE: usize = 48;
+
+/// Takes the movement, the wheel and the buttons out of the RAWINPUT at `b`, if it is a mouse's.
+///
+/// # Safety
+/// `RAW_MOUSE` bytes at `b` can be read and written.
+unsafe fn still_mouse(b: *mut u8) {
+    // RAWINPUTHEADER (24 bytes: type, size, device, wParam), then RAWMOUSE: flags (2), 2 of
+    // padding, button flags (2), button data (2), raw buttons (4), x (4), y (4).
+    // SAFETY: the caller's bytes.
+    unsafe {
+        if b.cast::<u32>().read_unaligned() == 0 {
+            b.add(28).cast::<u16>().write_unaligned(0);
+            b.add(30).cast::<u16>().write_unaligned(0);
+            b.add(32).cast::<u32>().write_unaligned(0);
+            b.add(36).cast::<i32>().write_unaligned(0);
+            b.add(40).cast::<i32>().write_unaligned(0);
         }
+    }
+}
+
+/// [`still_mouse`] for `count` RAWINPUTs one after another in `all`, as GetRawInputBuffer fills them:
+/// each tells its size, and the next begins at a multiple of 8.
+fn still_mice(all: &mut [u8], count: u32) {
+    let mut at = 0;
+    for _ in 0..count {
+        let Some(one) = all.get_mut(at..) else { return };
+        let Some(size) = one.get(4..8).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize) else { return };
+        if size < 24 || size > one.len() {
+            return;
+        }
+        if size >= RAW_MOUSE {
+            // SAFETY: that many bytes of the slice.
+            unsafe { still_mouse(one.as_mut_ptr()) };
+        }
+        at += size.next_multiple_of(8);
+    }
+}
+
+unsafe extern "system" fn get_raw_input_buffer(data: *mut c_void, size: *mut u32, header: u32) -> u32 {
+    GET_RAW_MANY.heard();
+    let (f, _within) = GET_RAW_MANY.on();
+    // The room there is, before the call may write something else there.
+    // SAFETY: what the port gave.
+    let room = if data.is_null() || size.is_null() { 0 } else { unsafe { size.read_unaligned() as usize } };
+    // SAFETY: the function that was in the slot, with what it was given.
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, *mut u32, u32) -> u32>(f)(data, size, header) };
+    if ALL_KEPT.load(Ordering::Acquire) && room > 0 && r != u32::MAX {
+        // SAFETY: the port's own room of that size.
+        still_mice(unsafe { std::slice::from_raw_parts_mut(data.cast(), room) }, r);
     }
     r
 }
@@ -284,7 +382,8 @@ const SDL_BUTTONS: [u32; 15] = [A, B, 0x4000, 0x8000, 0x0020, 0, 0x0010, LEFT_TH
 unsafe extern "C" fn sdl_button(pad: *mut c_void, button: i32) -> bool {
     // SAFETY: as above.
     let held = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, i32) -> bool>(SDL_BUTTON.load(Ordering::Acquire))(pad, button) };
-    let Some(&bit) = usize::try_from(button).ok().and_then(|b| SDL_BUTTONS.get(b)) else { return held };
+    // Paddles and a touchpad's click are none of XInput's.
+    let Some(&bit) = usize::try_from(button).ok().and_then(|b| SDL_BUTTONS.get(b)) else { return held && !ALL_KEPT.load(Ordering::Acquire) };
     if held {
         SDL_HELD_AT[button as usize].store(ms(), Ordering::Relaxed);
     }
@@ -301,6 +400,10 @@ unsafe extern "C" fn sdl_axis(pad: *mut c_void, axis: i32) -> i16 {
         // SDL's up-down is down positive; XInput's up positive.
         SDL_LEFT_Y.store(-i32::from(v), Ordering::Relaxed);
         SDL_LEFT_Y_AT.store(ms(), Ordering::Relaxed);
+    }
+    if axis == 0 && (v.unsigned_abs() > 8000 || SDL_LEFT_X.load(Ordering::Relaxed).unsigned_abs() <= 8000) {
+        SDL_LEFT_X.store(i32::from(v), Ordering::Relaxed);
+        SDL_LEFT_X_AT.store(ms(), Ordering::Relaxed);
     }
     if ALL_KEPT.load(Ordering::Acquire) {
         return 0;
@@ -432,18 +535,13 @@ unsafe fn import_slot(base: usize, dll: &str, function: &str) -> Option<*mut usi
     }
 }
 
-/// The library that reads the keys, the mouse and the pads where the exe is the game itself
-/// (larp-more-better v0.9.0 and later).
-pub const RUNTIME: &str = "larp_runtime.dll";
-
 /// The module of the port that reads the keys, the mouse and the pads, and its name for the log.
 fn reader() -> (usize, String) {
-    let wide: Vec<u16> = RUNTIME.encode_utf16().chain([0]).collect();
-    // SAFETY: plain queries. The port loads its library before the mods and never lets it go.
-    let (runtime, exe) = unsafe { (GetModuleHandleW(wide.as_ptr()) as usize, GetModuleHandleW(std::ptr::null()) as usize) };
-    if runtime != 0 {
-        return (runtime, RUNTIME.into());
+    if let Some((module, name)) = crate::port::library() {
+        return (module, name.into());
     }
+    // SAFETY: a plain query.
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     (exe, std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "the port".into()))
 }
 
@@ -463,6 +561,11 @@ pub fn start() {
         };
         put("user32.dll", "GetAsyncKeyState", get_async_key_state as *const () as usize, &GET_ASYNC);
         put("user32.dll", "GetRawInputData", get_raw_input_data as *const () as usize, &GET_RAW);
+        // Few ports have this one: no line in the log for those without.
+        // SAFETY: a mapped module.
+        if unsafe { import_slot(exe, "user32.dll", "GetRawInputBuffer") }.is_some() {
+            put("user32.dll", "GetRawInputBuffer", get_raw_input_buffer as *const () as usize, &GET_RAW_MANY);
+        }
         // SAFETY: as above.
         if let Some(slot) = unsafe { delay_slot(exe, "xinput1_4.dll", "XInputGetState") } {
             crate::log!("input: {name} finds XInputGetState at its first use of it: DriveHUD waits for that");
@@ -500,9 +603,33 @@ pub fn hook_xinput_late() {
 /// Looks whether the port's reading still comes by DriveHUD (`Through::look`). Called at each poll.
 pub fn look_again() {
     let now = ms();
-    GET_ASYNC.look(get_async_key_state as *const () as usize, now);
-    GET_RAW.look(get_raw_input_data as *const () as usize, now);
-    XINPUT_GET.look(xinput_get_state as *const () as usize, now);
+    GET_ASYNC.look(get_async_key_state as *const () as usize, now, ask_key);
+    GET_RAW.look(get_raw_input_data as *const () as usize, now, ask_raw);
+    GET_RAW_MANY.look(get_raw_input_buffer as *const () as usize, now, ask_raw_many);
+    XINPUT_GET.look(xinput_get_state as *const () as usize, now, ask_pad);
+}
+
+// What `Through::leads_here` asks another mod's function: a key that no keyboard has, a report that is
+// not there, how much room the waiting reports need, and the first pad.
+unsafe fn ask_key(f: usize) {
+    // SAFETY: the function in the port's slot, with its signature; so are the next three.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(i32) -> i16>(f)(0xFF) };
+}
+unsafe fn ask_raw(f: usize) {
+    let mut size = 0u32;
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32>(f)(std::ptr::null_mut(), RID_INPUT, std::ptr::null_mut(), &mut size, RAW_HEADER) };
+}
+unsafe fn ask_raw_many(f: usize) {
+    let mut size = 0u32;
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, *mut u32, u32) -> u32>(f)(std::ptr::null_mut(), &mut size, RAW_HEADER) };
+}
+unsafe fn ask_pad(f: usize) {
+    // SAFETY: plain data, ours to fill.
+    let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32>(f)(0, &mut s) };
 }
 
 /// The cell of SDL's own table that its exported function at `at` jumps through: `jmp [rip+..]`, with
@@ -519,11 +646,15 @@ unsafe fn sdl_cell(at: usize) -> Option<*mut usize> {
     cell.is_multiple_of(8).then_some(cell as *mut usize)
 }
 
-/// Puts `detour` in front of SDL's exported function at `at`, in the module at `sdl`. In SDL's table
-/// where that still leads to SDL's own function: the exported function's code stays SDL's then, by
-/// which other mods find the table (ViceX, to keep its menu's buttons from the game). Else in its code:
-/// a mod that is in the table already may put itself in there again and again, and the two would call
-/// each other without end.
+/// Puts `detour` in front of SDL's exported function at `at`, in the module at `sdl`: in the function of
+/// SDL's own that its table leads to. Neither the exported function's code nor the table changes, and other
+/// mods go by both. ViceX finds the table by that code, to keep its menu's buttons from the game. The emote
+/// wheel of VI-Emotes and FortVIemote goes by the table: with a function in it that is not SDL's, it takes
+/// the one that is there in the file, which only fills the table and jumps through it again. That led back
+/// to the wheel's own function, round and round, until the wheel gave up after two seconds, at each of the
+/// game's pictures (issue 25: DriveHUD stood in the table in v2.2.2).
+///
+/// Where the table leads to another mod's function already, in the exported function's code.
 unsafe fn hook_sdl_function(sdl: usize, at: usize, detour: usize, keep: &AtomicUsize) -> Result<&'static str, String> {
     // SAFETY: SDL's module and function, as the caller says.
     unsafe {
@@ -532,15 +663,9 @@ unsafe fn hook_sdl_function(sdl: usize, at: usize, detour: usize, keep: &AtomicU
         {
             let own = AtomicUsize::from_ptr(cell).load(Ordering::Acquire);
             if inside(sdl, own) {
-                let mut old: PAGE_PROTECTION_FLAGS = 0;
-                if VirtualProtect(cell.cast(), 8, PAGE_READWRITE, &mut old) != 0 {
-                    keep.store(own, Ordering::Release);
-                    let done = AtomicUsize::from_ptr(cell).compare_exchange(own, detour, Ordering::AcqRel, Ordering::Acquire);
-                    let mut was = 0;
-                    VirtualProtect(cell.cast(), 8, old, &mut was);
-                    if done.is_ok() {
-                        return Ok("in SDL's table");
-                    }
+                match crate::hooks::hook(own as *mut c_void, detour as *mut c_void, keep) {
+                    Ok(()) => return Ok("in SDL's own function"),
+                    Err(e) => crate::log!("input: SDL's own function not hooked: {e}"),
                 }
             }
         }
@@ -617,9 +742,9 @@ fn lately(at: &AtomicU64, now: u64) -> bool {
 
 /// The pads' buttons held now (XInput's bits, all pads together) and the left stick's up-down
 /// (-1 to 1, up positive) of the one pushed furthest.
-pub fn pad() -> (u32, f32) {
+pub fn pad() -> (u32, [f32; 2]) {
     let mut buttons = 0u32;
-    let mut y = 0i32;
+    let (mut x, mut y) = (0i32, 0i32);
     for slot in 0..4 {
         let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
         // SAFETY: ours to fill.
@@ -628,6 +753,10 @@ pub fn pad() -> (u32, f32) {
             let ly = i32::from(s.Gamepad.sThumbLY);
             if ly.abs() > y.abs() {
                 y = ly;
+            }
+            let lx = i32::from(s.Gamepad.sThumbLX);
+            if lx.abs() > x.abs() {
+                x = lx;
             }
         }
     }
@@ -644,12 +773,50 @@ pub fn pad() -> (u32, f32) {
             y = sy;
         }
     }
-    (buttons, (y as f32 / 32767.0).clamp(-1.0, 1.0))
+    if lately(&SDL_LEFT_X_AT, now) {
+        let sx = SDL_LEFT_X.load(Ordering::Relaxed);
+        if sx.abs() > x.abs() {
+            x = sx;
+        }
+    }
+    (buttons, [x, y].map(|n| (n as f32 / 32767.0).clamp(-1.0, 1.0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_reports_of_the_mouse_at_once_are_made_still() {
+        // A mouse, a keyboard (40 bytes) and a mouse, as Windows puts them in the port's room.
+        let mut all = vec![0u8; 48 + 40 + 48 + 48];
+        let mut put = |at: usize, kind: u32, size: u32| {
+            all[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            all[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+            all[at + 24..at + size as usize].fill(7);
+        };
+        put(0, 0, 48);
+        put(48, 1, 40);
+        put(88, 0, 48);
+        put(136, 0, 48);
+        let before = all.clone();
+        still_mice(&mut all, 3);
+        for at in [0, 88] {
+            assert_eq!(all[at + 28..at + 44], [0; 16], "the mouse at {at} stands still");
+            assert_eq!(all[at..at + 28], before[at..at + 28], "what kind it is stays");
+        }
+        assert_eq!(all[48..88], before[48..88], "a key is not touched");
+        assert_eq!(all[136..], before[136..], "nothing past the count");
+        // Sizes that cannot be: it stops, and reads nothing outside.
+        for size in [0u32, 23, 5000] {
+            let mut odd = before.clone();
+            odd[4..8].copy_from_slice(&size.to_le_bytes());
+            let was = odd.clone();
+            still_mice(&mut odd, 9);
+            assert_eq!(odd, was);
+        }
+        still_mice(&mut [], 2);
+    }
 
     /// What is kept is one for the whole program: one test at a time.
     static KEEPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -688,7 +855,11 @@ mod tests {
         button == 1 || button == 12
     }
     unsafe extern "C" fn made_up_axis(_: *mut c_void, axis: i32) -> i16 {
-        if axis == 1 { -32768 } else { 0 }
+        match axis {
+            0 => 20_000,
+            1 => -32768,
+            _ => 0,
+        }
     }
 
     #[test]
@@ -724,8 +895,10 @@ mod tests {
         keep(true, &[], 0);
         assert_eq!(game(0), (0, 0, 0));
         assert!(unsafe { !sdl_button(null, 1) && !sdl_button(null, 12) && sdl_axis(null, 1) == 0 });
-        let (buttons, up) = pad();
+        assert_eq!(unsafe { sdl_axis(null, 0) }, 0);
+        let (buttons, [right, up]) = pad();
         assert!(buttons & (B | DPAD_DOWN) == B | DPAD_DOWN && up == 1.0, "{buttons:#x} {up}");
+        assert!((right - 0.61).abs() < 0.01, "the stick to the right too: {right}");
         keep(false, &[], 0);
     }
 
@@ -828,6 +1001,12 @@ mod tests {
         unsafe { std::mem::transmute::<usize, Read>(PORT.load(Ordering::Acquire))(vk) }
     }
 
+    /// A key none of these keeps.
+    unsafe fn ask_test(f: usize) {
+        // SAFETY: as above.
+        unsafe { std::mem::transmute::<usize, Read>(f)(0xFF) };
+    }
+
     #[test]
     fn another_mod_in_the_same_slot() {
         let me = ours as *const () as usize;
@@ -835,52 +1014,134 @@ mod tests {
         // SAFETY: the tests' own slot.
         assert!(unsafe { OURS.put(PORT.as_ptr(), me) });
         assert_eq!((port_reads(7), port_reads(5), port_reads(6)), (0, 5, 6));
-        OURS.look(me, 1000);
+        OURS.look(me, 1000, ask_test);
         assert_eq!(OURS.since.load(Ordering::Relaxed), 0, "in the slot: nothing to look at");
 
         // One that calls on: the calls still come here, however long it takes.
         OTHER_BEFORE.store(PORT.swap(calls_on as *const () as usize, Ordering::AcqRel), Ordering::Release);
         for t in 0..100 {
             assert_eq!((port_reads(7), port_reads(5), port_reads(6)), (0, 5, 0));
-            OURS.look(me, 1000 + 100 * t);
+            OURS.look(me, 1000 + 100 * t, ask_test);
+        }
+        assert_eq!(PORT.load(Ordering::Relaxed), calls_on as *const () as usize, "left alone");
+        // Also while the port reads nothing (its window is behind).
+        for t in 0..100 {
+            OURS.look(me, 11_000 + 100 * t, ask_test);
         }
         assert_eq!(PORT.load(Ordering::Relaxed), calls_on as *const () as usize, "left alone");
 
-        // The port reads nothing for a while (its window is behind): DriveHUD goes in front though
-        // that one calls on. Nothing goes round and round, and each still keeps its key.
-        OURS.look(me, 11_000);
-        OURS.look(me, 11_399);
-        assert_ne!(PORT.load(Ordering::Relaxed), me, "not at once");
-        OURS.look(me, 11_400);
-        assert_eq!(PORT.load(Ordering::Relaxed), me);
+        // DriveHUD's own function in the slot twice, one that calls on between: nothing goes round and
+        // round, and each still keeps its key.
+        // SAFETY: as above.
+        assert!(unsafe { OURS.put(PORT.as_ptr(), me) });
         assert_eq!((port_reads(7), port_reads(5), port_reads(6), port_reads(8)), (0, 5, 0, 8));
 
-        // One that leaves DriveHUD out: DriveHUD goes in front of it.
+        // One that leaves DriveHUD out: DriveHUD goes in front of it, though not at once.
         PORT.store(leaves_out as *const () as usize, Ordering::Release);
         assert_eq!(port_reads(7), 7, "the game gets what DriveHUD keeps");
         for t in 0..10 {
             port_reads(7);
             // DriveHUD's own reading goes on meanwhile: that is not the port's.
             assert_eq!(we_read(7), 7);
-            OURS.look(me, 30_000 + 100 * t);
+            OURS.look(me, 30_000 + 100 * t, ask_test);
+            assert_eq!(PORT.load(Ordering::Relaxed) == me, t >= 5, "{t}");
         }
-        assert_eq!(PORT.load(Ordering::Relaxed), me);
         assert_eq!((port_reads(7), port_reads(5), port_reads(8)), (0, 0, 8));
 
         // Not for ever: two that both want to be in front would go on.
         for round in 0..5u64 {
             PORT.store(leaves_out as *const () as usize, Ordering::Release);
             for t in 0..10 {
-                OURS.look(me, 40_000 + 2000 * round + 100 * t);
+                OURS.look(me, 40_000 + 2000 * round + 100 * t, ask_test);
             }
         }
-        assert_eq!(OURS.times.load(Ordering::Relaxed), Through::TIMES);
+        assert_eq!(OURS.times.load(Ordering::Relaxed), 4);
         assert_eq!(PORT.load(Ordering::Relaxed), leaves_out as *const () as usize);
         assert_eq!(OURS.depth(), 0);
     }
 
-    /// The SDL3.dll of the larp-more-better here (or `DRIVEHUD_SDL`): hooked in its table, its code as it
-    /// was; where another mod is in the table already, in its code.
+    // ---- The emote wheel of VI-Emotes and FortVIemote (issue 25) --------------------------------
+
+    static WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+    static WHEEL_SLOT: AtomicUsize = AtomicUsize::new(0);
+    static BY_WHEEL: Through = Through::new("Wheel", 1);
+
+    unsafe extern "system" fn ours_by_wheel(vk: i32) -> i16 {
+        BY_WHEEL.heard();
+        let (f, _within) = BY_WHEEL.on();
+        // SAFETY: the functions of these tests.
+        unsafe { std::mem::transmute::<usize, Read>(f)(vk) }
+    }
+    /// What the wheel puts in the port's slot: on to DriveHUD while it is closed, past it while it is open.
+    unsafe extern "system" fn wheel(vk: i32) -> i16 {
+        // SAFETY: as above.
+        unsafe { if WHEEL_OPEN.load(Ordering::Relaxed) { windows(vk) } else { ours_by_wheel(vk) } }
+    }
+
+    /// DriveHUD went in front of the wheel's function while the port still loaded, and again while the
+    /// wheel was open: the port then got no keys and no mouse, until the wheel took the slot back.
+    #[test]
+    fn the_emote_wheel_is_left_in_front() {
+        let (me, theirs) = (ours_by_wheel as *const () as usize, wheel as *const () as usize);
+        WHEEL_SLOT.store(windows as *const () as usize, Ordering::Release);
+        // SAFETY: the tests' own slot.
+        assert!(unsafe { BY_WHEEL.put(WHEEL_SLOT.as_ptr(), me) });
+        WHEEL_SLOT.store(theirs, Ordering::Release);
+        // Eight seconds in which the port asks for nothing, then ten with the wheel open.
+        for t in 0..1000 {
+            BY_WHEEL.look(me, 1 + 8 * t, ask_test);
+        }
+        WHEEL_OPEN.store(true, Ordering::Relaxed);
+        for t in 0..1250 {
+            BY_WHEEL.look(me, 8001 + 8 * t, ask_test);
+        }
+        assert_eq!(WHEEL_SLOT.load(Ordering::Relaxed), theirs);
+        assert_eq!(BY_WHEEL.times.load(Ordering::Relaxed), 1, "never in front of it");
+        WHEEL_OPEN.store(false, Ordering::Relaxed);
+    }
+
+    /// The four questions change nothing, and Windows' functions take them.
+    #[test]
+    fn asking_does_no_harm() {
+        let user = unsafe { GetModuleHandleW("user32.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr()) };
+        let of = |n: &std::ffi::CStr| unsafe { GetProcAddress(user, n.as_ptr().cast()) }.unwrap() as usize;
+        // SAFETY: each with the function it is for.
+        unsafe {
+            ask_key(of(c"GetAsyncKeyState"));
+            ask_raw(of(c"GetRawInputData"));
+            ask_raw_many(of(c"GetRawInputBuffer"));
+            ask_pad(made_up_pad as *const () as usize);
+        }
+    }
+
+    static SDL_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+    static SDL_WHEEL_ROUNDS: AtomicU32 = AtomicU32::new(0);
+    static SDL_WHEEL_BEFORE: AtomicUsize = AtomicUsize::new(0);
+    static SDL_WHEEL_PAST: AtomicUsize = AtomicUsize::new(0);
+
+    /// What the emote wheel puts in SDL's table: past other mods while it is open. Its own one goes round
+    /// for two seconds before it gives up; this one a hundred times.
+    unsafe extern "C" fn sdl_wheel(pad: *mut c_void, b: i32) -> bool {
+        let open = SDL_WHEEL_OPEN.load(Ordering::Relaxed) && SDL_WHEEL_ROUNDS.fetch_add(1, Ordering::Relaxed) < 100;
+        let on = if open { &SDL_WHEEL_PAST } else { &SDL_WHEEL_BEFORE };
+        // SAFETY: SDL's own, or what was in its table.
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, i32) -> bool>(on.load(Ordering::Acquire))(pad, b) }
+    }
+
+    /// Puts it in, as the wheel does: with another mod's function in `cell`, the way past that one is what
+    /// the cell holds in the file (`in_file`).
+    unsafe fn sdl_wheel_in(sdl: usize, cell: *mut usize, in_file: usize) {
+        // SAFETY: SDL's cell.
+        unsafe {
+            let before = *cell;
+            SDL_WHEEL_BEFORE.store(before, Ordering::Release);
+            SDL_WHEEL_PAST.store(if inside(sdl, before) { before } else { in_file }, Ordering::Release);
+            swap_slot(cell, sdl_wheel as *const () as usize, |_| {}).unwrap();
+        }
+    }
+
+    /// The SDL3.dll of the larp-more-better here (or `DRIVEHUD_SDL`): hooked behind its table, its code and
+    /// its table as they were; where another mod is in the table already, in its code.
     #[test]
     fn sdls_code_stays_sdls() {
         use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
@@ -903,17 +1164,43 @@ mod tests {
         unsafe {
             let sdl = LoadLibraryW(wide.as_ptr());
             assert!(!sdl.is_null());
+            let (sdl, base) = (sdl, sdl as usize);
             let of = |n: &std::ffi::CStr| GetProcAddress(sdl, n.as_ptr().cast()).unwrap() as usize;
+            let (b_at, a_at) = (of(c"SDL_GetGamepadButton"), of(c"SDL_GetGamepadAxis"));
+            // No function of SDL was called yet: its table is as in the file.
+            let b_cell = sdl_cell(b_at).unwrap();
+            let in_file = *b_cell;
             let version: unsafe extern "C" fn() -> i32 = std::mem::transmute(of(c"SDL_GetVersion"));
             assert!(version() > 3_000_000);
-            let (b_at, a_at) = (of(c"SDL_GetGamepadButton"), of(c"SDL_GetGamepadAxis"));
+            let b_own = *b_cell;
+            assert!(inside(base, in_file) && inside(base, b_own) && in_file != b_own);
+            // No other function of SDL is the same code.
+            assert_eq!((-300isize..300).filter(|i| *b_cell.offset(*i) == b_own).count(), 1);
             let code = |at: usize| std::slice::from_raw_parts(at as *const u8, 16).to_vec();
             let (b_code, a_code) = (code(b_at), code(a_at));
             let b: unsafe extern "C" fn(*mut c_void, i32) -> bool = std::mem::transmute(b_at);
             let a: unsafe extern "C" fn(*mut c_void, i32) -> i16 = std::mem::transmute(a_at);
-            assert_eq!(hook_sdl_function(sdl as usize, b_at, button as *const () as usize, &BUTTON), Ok("in SDL's table"));
-            assert_eq!(code(b_at), b_code);
-            assert!(b(std::ptr::null_mut(), 3) && !b(std::ptr::null_mut(), 2));
+            // As v2.2.2 did it, in the table: with the wheel open it goes round until the wheel gives up.
+            let pad = std::ptr::null_mut();
+            swap_slot(b_cell, button as *const () as usize, |own| BUTTON.store(own, Ordering::Release)).unwrap();
+            sdl_wheel_in(base, b_cell, in_file);
+            assert!(b(pad, 3) && !b(pad, 2), "closed: no harm");
+            SDL_WHEEL_OPEN.store(true, Ordering::Relaxed);
+            b(pad, 3);
+            assert_eq!(SDL_WHEEL_ROUNDS.swap(0, Ordering::Relaxed), 101, "round and round");
+            SDL_WHEEL_OPEN.store(false, Ordering::Relaxed);
+            swap_slot(b_cell, b_own, |_| {}).unwrap();
+
+            // As it is done now.
+            assert_eq!(hook_sdl_function(base, b_at, button as *const () as usize, &BUTTON), Ok("in SDL's own function"));
+            assert_eq!((code(b_at), *b_cell), (b_code, b_own));
+            assert!(b(pad, 3) && !b(pad, 2));
+            sdl_wheel_in(base, b_cell, in_file);
+            assert!(b(pad, 3) && !b(pad, 2), "closed");
+            SDL_WHEEL_OPEN.store(true, Ordering::Relaxed);
+            assert!(b(pad, 3) && !b(pad, 2), "open");
+            assert_eq!(SDL_WHEEL_ROUNDS.load(Ordering::Relaxed), 2, "once for each call");
+            SDL_WHEEL_OPEN.store(false, Ordering::Relaxed);
             // The table's cell for the axes holds another mod's function by now.
             let cell = sdl_cell(a_at).unwrap();
             unsafe extern "C" fn theirs(_: *mut c_void, _: i32) -> i16 {
@@ -921,7 +1208,7 @@ mod tests {
             }
             assert!(swap_slot(cell, theirs as *const () as usize, |_| {}).is_some());
             assert_eq!(a(std::ptr::null_mut(), 0), 5);
-            assert_eq!(hook_sdl_function(sdl as usize, a_at, axis as *const () as usize, &AXIS), Ok("in its code"));
+            assert_eq!(hook_sdl_function(base, a_at, axis as *const () as usize, &AXIS), Ok("in its code"));
             assert_ne!(code(a_at), a_code);
             assert_eq!(a(std::ptr::null_mut(), 0), 77);
             let on: unsafe extern "C" fn(*mut c_void, i32) -> i16 = std::mem::transmute(AXIS.load(Ordering::Acquire));

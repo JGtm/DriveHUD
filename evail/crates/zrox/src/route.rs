@@ -171,6 +171,26 @@ pub fn spread(signs: &[Sign], eye: Vec3, size: f32) -> Vec<Sign> {
     kept
 }
 
+/// Only `count` arrows of a row, side by side (0: the whole row): those that stand straight ahead of a
+/// player at `eye` on the way to the turn at `turn`, as the sign at the end of a road does.
+pub fn fewer(signs: Vec<Sign>, eye: Vec3, turn: Vec3, count: usize) -> Vec<Sign> {
+    if count == 0 || signs.len() <= count {
+        return signs;
+    }
+    let ahead = heading_of(turn - eye);
+    // How far to the side of the way ahead an arrow is; one that doesn't show from there comes last.
+    let aside = |s: &Sign| wrap_angle(heading_of(s.at - eye) - ahead).abs() + if s.seen(eye, true) { 0.0 } else { 10.0 };
+    // Where the row goes on away from the player several are straight ahead: the first of them.
+    let mut middle = 0;
+    for i in 1..signs.len() {
+        if aside(&signs[i]) < aside(&signs[middle]) - 0.02 {
+            middle = i;
+        }
+    }
+    let first = middle.saturating_sub(count / 2).min(signs.len() - count);
+    signs[first..first + count].to_vec()
+}
+
 /// The big arrows that stand at a corner, as in the game's own races: a row that follows the turn
 /// along its outer side, from beside the lane the player comes in to across the junction.
 #[derive(Clone, Debug, PartialEq)]
@@ -954,6 +974,34 @@ mod tests {
         let s = spread(&row, Vec3::new(0.0, 0.0, 10.0), 2.5);
         assert_eq!(s.len(), 3, "{s:?}");
         assert!(spread(&[], Vec3::ZERO, 2.5).is_empty() && spread(&row[..1], Vec3::ZERO, 2.5).len() == 1);
+    }
+
+    #[test]
+    fn a_few_arrows_stand_straight_ahead() {
+        for (side, degrees) in [(1.0, 90.0f32), (-1.0, 90.0), (1.0, 45.0), (-1.0, 45.0), (1.0, 130.0), (-1.0, 130.0)] {
+            let out = degrees.to_radians();
+            let r = line(&[(0.0, 0.0), (0.0, 200.0), (side * 150.0 * out.sin(), 200.0 + 150.0 * out.cos())]);
+            let c = r.corners(300.0, 200.0).remove(0);
+            let eye = r.at(c.left + SIGN_EYE);
+            let row = spread(&c.signs, eye, 2.5);
+            assert_eq!(fewer(row.clone(), eye, c.at, 0), row, "the whole row");
+            assert_eq!(fewer(row.clone(), eye, c.at, 99), row, "no more than there are");
+            for count in [1, 3] {
+                let few = fewer(row.clone(), eye, c.at, count);
+                assert_eq!(few.len(), count);
+                let from = row.iter().position(|s| *s == few[0]).unwrap();
+                assert_eq!(few[..], row[from..from + count], "side by side, as they stood");
+                // The one in the middle is right in front of a player who drives up to the turn, and shows
+                // from there until they turn.
+                let s = few[count / 2];
+                let to = s.at - eye;
+                assert!(to.y > 20.0 && (to.x / to.y).atan().to_degrees().abs() < 10.0, "{side} {degrees} {count}: {to:?}");
+                for back in [SIGN_EYE, 25.0, 15.0] {
+                    assert!(s.seen(r.at(c.left + back), true), "{side} {degrees} {count}: {back} m before the turn");
+                }
+            }
+        }
+        assert!(fewer(Vec::new(), Vec3::ZERO, Vec3::new(0.0, 9.0, 0.0), 1).is_empty());
     }
 
     #[test]

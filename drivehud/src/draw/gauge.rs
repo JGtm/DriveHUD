@@ -54,17 +54,24 @@ pub struct Gauge {
     pub style: u32,
     /// The vehicle's functions that are on (the trainer's bits), for the styles' lamps.
     pub functions: u32,
-    /// An aircraft's nose above the horizon and its right side below it, whole degrees.
+    /// An aircraft's nose above the horizon and its right side below it, whole degrees; how far a motorcycle
+    /// leans to the right.
     pub pitch: Option<i16>,
     pub roll: Option<i16>,
-    /// The hazard lights are in the lit half of their blink.
+    /// The hazard lights and the turn signals are in the lit half of their blink.
     pub blink: bool,
-    /// The dashboard's small meters in percent (2026-12-22): the petrol left, how whole the engine
-    /// is, the nitrous left; `None` where the vehicle has none. And whether the nitrous is on.
+    /// The small meters in percent (2026-12-22): the petrol left, how whole the engine is, the nitrous left (not in
+    /// the Standard style; Minimal has none of them); `None` where the vehicle has none. And whether the nitrous
+    /// is on.
     pub fuel: Option<u8>,
     pub engine: Option<u8>,
     pub nitrous: Option<u8>,
     pub boosting: bool,
+    /// `fuel` is what is left in an electric car's battery.
+    pub electric: bool,
+    /// How hard an electric car's motor pulls in percent, below 0 how hard it brakes the car: shown in place of the
+    /// revs, which its driver knows nothing of.
+    pub power: Option<i8>,
     /// The GPS route, above the gauge (None: no route, or not wanted).
     pub route: Option<route::Directions>,
     /// It stands on the left: the key panel and the route keep to its left edge.
@@ -94,6 +101,12 @@ pub const REVERSING: u32 = 8;
 pub const KEY_HINTS: u32 = 16;
 /// The speed in mph, not km/h (Evail Speedometer's Units row, 2026-12-15).
 pub const MPH: u32 = 32;
+/// The vehicle has stood still for a while (the Fade when parked row, 2026-12-28).
+pub const PARKED: u32 = 64;
+/// The gear is P (2026-12-28).
+pub const IN_PARK: u32 = 128;
+/// [`Gauge::kind`] of a motorcycle.
+pub const MOTORCYCLE: u32 = 11;
 
 /// A gauge drawn: RGBA with straight alpha, rows top to bottom.
 pub struct Rgba {
@@ -311,11 +324,10 @@ fn cap_text(key: &str) -> &str {
     }
 }
 
-/// The panel of keys, `w` wide: for each function its icon in a round badge (lit in its colour
+/// The panel of keys, at most `w` wide: for each function its icon in a round badge (lit in its colour
 /// while it is on, grey while off) and its keycap(s), in rows from the right like the gauge's
 /// corner.
 fn draw_keys(keys: &[Hint], w: u32, k: f32, on: &mut Sheet) -> Option<Layer> {
-    let wf = w as f32;
     let cap_face = Face::ui(12.5 * k, true);
     let (badge_r, cap_h, cap_min) = (14.0 * k, 22.0 * k, 24.0 * k);
     let (pad_x, pad_y, row_h, gap) = (12.0 * k, 7.0 * k, 36.0 * k, 12.0 * k);
@@ -333,9 +345,9 @@ fn draw_keys(keys: &[Hint], w: u32, k: f32, on: &mut Sheet) -> Option<Layer> {
         })
         .collect();
     let cell_w = |c: &Vec<f32>| badge_r * 2.0 + 5.0 * k + c.iter().sum::<f32>() + 3.0 * k * c.len().saturating_sub(1) as f32;
-    let room = wf - pad_x * 2.0;
+    let room = w as f32 - pad_x * 2.0;
     let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut used = 0.0;
+    let (mut used, mut longest) = (0.0f32, 0.0f32);
     for (i, c) in caps.iter().enumerate() {
         let cw = cell_w(c);
         let row = rows.last_mut()?;
@@ -346,7 +358,13 @@ fn draw_keys(keys: &[Hint], w: u32, k: f32, on: &mut Sheet) -> Option<Layer> {
             used += if row.is_empty() { cw } else { gap + cw };
             row.push(i);
         }
+        longest = longest.max(used);
     }
+    // As wide as the gauge, in one column with it, unless that leaves room for another key: a
+    // helicopter has one only.
+    let snug = (longest + pad_x * 2.0).ceil() as u32;
+    let w = if snug as f32 + 40.0 * k < w as f32 { snug } else { w };
+    let wf = w as f32;
     let h = (pad_y * 2.0 + row_h * rows.len() as f32).round() as u32;
     let (mut l, mut pen) = (on.layer(w, h), Pen);
     let hf = h as f32;
@@ -475,6 +493,30 @@ fn icon(l: &mut Layer, name: &str, (cx, cy): (f32, f32), s: f32, ink: Col) {
                 l.circle(p(x, 0.42), 0.2 * r, ink, 1.0);
             }
         }
+        // A car seen from above, a door out on either side.
+        "door" => {
+            l.round_rect((cx - 0.38 * r, cy - 0.95 * r, cx + 0.38 * r, cy + 0.95 * r), 0.26 * r, Some(w), |_| (ink, 1.0));
+            line(l, (-0.2, -0.38), (0.2, -0.38));
+            line(l, (-0.2, 0.5), (0.2, 0.5));
+            for d in [-1.0, 1.0] {
+                line(l, (0.42 * d, -0.22), (0.95 * d, 0.2));
+            }
+        }
+        // A tyre on the road, cut through, with a mark of exclamation in it.
+        "tyre" => {
+            let side = [(0.5, -0.8), (0.78, -0.25), (0.78, 0.2), (0.5, 0.62)];
+            for d in [-1.0, 1.0] {
+                for i in 0..side.len() - 1 {
+                    line(l, (side[i].0 * d, side[i].1), (side[i + 1].0 * d, side[i + 1].1));
+                }
+            }
+            line(l, (-0.62, 0.62), (0.62, 0.62));
+            for x in [-0.42, 0.0, 0.42] {
+                line(l, (x, 0.62), (x, 0.88));
+            }
+            line(l, (0.0, -0.6), (0.0, 0.02));
+            l.circle(p(0.0, 0.3), 0.11 * r, ink, 1.0);
+        }
         // The power sign.
         "engine" => {
             let (ox, oy) = p(0.0, 0.08);
@@ -491,6 +533,13 @@ fn icon(l: &mut Layer, name: &str, (cx, cy): (f32, f32), s: f32, ink: Col) {
             line(l, (0.5, 0.5), (0.85, 0.5));
             line(l, (0.85, 0.5), (0.85, -0.3));
             line(l, (0.85, -0.3), (0.5, -0.7));
+        }
+        // A battery with a flash in it.
+        "battery" => {
+            l.round_rect((cx - 0.95 * r, cy - 0.58 * r, cx + 0.72 * r, cy + 0.58 * r), 0.2 * r, Some(w), |_| (ink, 1.0));
+            l.poly(&[p(0.72, -0.24), p(0.98, -0.24), p(0.98, 0.24), p(0.72, 0.24)], ink, 1.0);
+            l.poly(&[p(0.04, -0.42), p(-0.5, 0.1), p(-0.12, 0.1)], ink, 1.0);
+            l.poly(&[p(-0.27, 0.42), p(0.27, -0.1), p(-0.11, -0.1)], ink, 1.0);
         }
         // An engine block, as on a car's warning lamp.
         "motor" => {
@@ -582,6 +631,9 @@ fn draw_gauge(g: &Gauge, k: f32, on: &mut Sheet) -> Option<Layer> {
         Family::Boat => (300.0, 172.0),
         Family::Aircraft => (340.0, 176.0),
     };
+    // The petrol and the engine under it (2026-12-28), as in the Dashboard.
+    let meters = matches!(family, Family::Car | Family::Motorcycle) && (g.fuel.is_some() || g.engine.is_some());
+    let dh = if meters { dh + styles::STRIP - 2.0 } else { dh };
     let (w, h) = ((dw * k).round() as u32, (dh * k).round() as u32);
     let (mut l, mut pen) = (on.layer(w, h), Pen);
     let (wf, hf) = (w as f32, h as f32);
@@ -604,6 +656,10 @@ fn draw_gauge(g: &Gauge, k: f32, on: &mut Sheet) -> Option<Layer> {
         Family::Bicycle => bicycle(&mut l, &mut pen, g, k, a, b),
         Family::Boat => boat(&mut l, &mut pen, g, k, a, b),
         Family::Aircraft => aircraft(&mut l, &mut pen, g, k, b),
+    }
+    if meters {
+        let g = Gauge { nitrous: None, ..g.clone() };
+        styles::meters(&mut l, &g, k, hf - 20.0 * k, (16.0 * k, 138.0 * k), (0.0, 0.0), (wf - 138.0 * k, wf - 16.0 * k));
     }
     Some(l)
 }
@@ -638,13 +694,20 @@ fn scale_of(top_kmh: u32, fallback: f32, least: f32) -> (f32, f32) {
     ((top / step).ceil() * step, step)
 }
 
-/// The gear shown: OFF with the engine off and standing, R backing up, the game's gear when it
+/// The gear shown: OFF with the engine off and standing, R backing up, P in park, the game's gear when it
 /// gives one, else D.
 fn gear_text(g: &Gauge) -> (String, bool) {
     if g.kmh == 0 && g.flags & ENGINE_ON == 0 {
         return ("OFF".into(), false);
     }
-    if g.flags & REVERSING != 0 || g.gear == Some(-1) {
+    if g.flags & REVERSING != 0 {
+        return ("R".into(), true);
+    }
+    // Before the gear: the game leaves a car that has backed up in reverse until it goes on (seen 2026-12-28).
+    if g.flags & IN_PARK != 0 {
+        return ("P".into(), false);
+    }
+    if g.gear == Some(-1) {
         return ("R".into(), true);
     }
     match g.gear {
@@ -654,9 +717,50 @@ fn gear_text(g: &Gauge) -> (String, bool) {
     }
 }
 
-/// Whether the gauge has the engine's speed and redline to draw the rev strip from.
+/// Whether the gauge has the engine's speed and redline to draw the rev strip from, or an electric car's power.
 fn revs_known(g: &Gauge) -> bool {
-    g.rpm.is_some() && g.redline >= 1000
+    g.power.is_some() || g.rpm.is_some() && g.redline >= 1000
+}
+
+/// Where no power stands on an electric car's scale: what is below it is what the motor brakes with.
+const NO_POWER: f32 = 0.2;
+
+/// Where `power` stands on that scale, 0 to 1.
+fn power_at(power: i8) -> f32 {
+    let p = f32::from(power) / 100.0;
+    NO_POWER + p * if p < 0.0 { NO_POWER } else { 1.0 - NO_POWER }
+}
+
+/// The strip in an electric car's place for the revs: from the zero to the right in the car's colours what the
+/// motor pulls with, to the left in green what it brakes with.
+fn power_strip(l: &mut Layer, pen: &mut Pen, power: i8, k: f32, a: Col, b: Col, y0: f32) {
+    let (x0, x1, y1) = (18.0 * k, l.w as f32 - 18.0 * k, y0 + 11.0 * k);
+    let (n, none, gap, skew) = (30, 6, 2.5 * k, 4.0 * k);
+    // Wider between the two.
+    let split = 5.0 * k;
+    let sw = (x1 - x0 - skew - split - gap * (n - 1) as f32) / n as f32;
+    let left = |i: i32| x0 + i as f32 * (sw + gap) + if i >= none { split } else { 0.0 };
+    let lit = power_at(power) * n as f32;
+    for i in 0..n {
+        let x = left(i);
+        let pts = [(x + skew, y0), (x + sw + skew, y0), (x + sw, y1), (x, y1)];
+        let (on, c) = if i < none {
+            (((i + 1) as f32 - lit).clamp(0.0, 1.0), styles::GREEN)
+        } else {
+            ((lit - i as f32).clamp(0.0, 1.0), mix(a, b, (i - none) as f32 / (n - none - 1) as f32))
+        };
+        l.poly(&pts, if i < none { styles::GREEN } else { INK }, if i < none { 0.2 } else { 0.13 } * (1.0 - on));
+        if on > 0.0 {
+            l.poly(&pts, c, on);
+        }
+    }
+    let face = Face::ui(10.5 * k, true);
+    let y = y1 + 10.0 * k;
+    pen.text(l, "CHARGE", face, x0, y, 0.0, deep(styles::GREEN), 0.9);
+    let (from, to) = (left(none) + skew / 2.0, left(n - 1) + sw + skew / 2.0);
+    for v in [0, 25, 50, 75, 100] {
+        pen.text(l, &v.to_string(), face, from + (to - from) * v as f32 / 100.0, y, if v == 100 { 0.8 } else { 0.5 }, INK_SOFT, 0.9);
+    }
 }
 
 /// The rev strip under a car's dial (2026-12-14 evening): slanted
@@ -664,6 +768,9 @@ fn revs_known(g: &Gauge) -> bool {
 /// stretch before the redline amber and from the redline on red (tinted red standing still too),
 /// the thousands under it.
 fn revs(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col, y0: f32) {
+    if let Some(power) = g.power {
+        return power_strip(l, pen, power, k, a, b, y0);
+    }
     let Some(rpm) = g.rpm.filter(|_| revs_known(g)) else { return };
     let w = l.w as f32;
     let redline = g.redline as f32;
@@ -760,6 +867,12 @@ fn car(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
     pen.text(l, &speed.to_string(), Face::ui(44.0 * k, true), cx, 110.0 * k, 0.5, INK, 1.0);
     pen.text(l, unit(g), Face::ui(14.0 * k, true), cx, 140.0 * k, 0.5, INK_SOFT, 1.0);
     gear_box(l, pen, g, k, (cx, 178.0 * k), (36.0 * k, 28.0 * k), b);
+    // Its lamps, in the corners under the dial: there only while lit.
+    for (name, bit, x) in [("door", styles::DOOR, 30.0 * k), ("trunk", styles::TRUNK, 60.0 * k), ("hood", styles::HOOD, w - 60.0 * k), ("tyre", styles::TYRE, w - 30.0 * k)] {
+        if g.functions & bit != 0 {
+            icon(l, name, (x, 182.0 * k), 24.0 * k, lit(name));
+        }
+    }
     revs(l, pen, g, k, a, b, 206.0 * k);
 }
 
@@ -769,7 +882,11 @@ fn motorcycle(l: &mut Layer, pen: &mut Pen, g: &Gauge, k: f32, a: Col, b: Col) {
     let (max, _) = scale_of(top, unit_f(g, 200.0), unit_f(g, 40.0));
     let nw = pen.text(l, &speed.to_string(), Face::ui(54.0 * k, true), 16.0 * k, 66.0 * k, 0.0, INK, 1.0);
     pen.text(l, unit(g), Face::ui(14.0 * k, true), 16.0 * k + nw + 7.0 * k, 80.0 * k, 0.0, INK_SOFT, 1.0);
+    if g.functions & styles::TYRE != 0 {
+        icon(l, "tyre", (16.0 * k + nw + 20.0 * k, 55.0 * k), 21.0 * k, lit("tyre"));
+    }
     gear_box(l, pen, g, k, (w - 16.0 * k - 19.0 * k, 66.0 * k), (38.0 * k, 40.0 * k), b);
+    styles::lean(l, pen, g, k, (194.0 * k, 80.0 * k), 29.0 * k, |t| mix(a, b, t), false);
     // The segment bar.
     let (x0, x1, y0, y1) = (16.0 * k, w - 16.0 * k, 102.0 * k, 118.0 * k);
     let (n, gap, skew) = (24, 3.0 * k, 5.0 * k);
@@ -918,6 +1035,34 @@ const MENU_B: Col = rgb(140, 255, 220);
 const MENU_W: f32 = 300.0;
 const MENU_ROW: f32 = 34.0;
 
+/// The rows with an icon of the menu's own, by their labels: the first page's, and the key panel's.
+fn page_icon(label: &str) -> bool {
+    matches!(label, "Speedometer" | "Look" | "Visibility" | "Route" | "Vehicle" | "Menu key" | "Key panel")
+}
+
+/// How many lines the text under the menu's rows has room for, drawn at the scale `k`.
+fn menu_text_lines(k: f32) -> usize {
+    if k < 0.62 { 3 } else { 2 }
+}
+
+/// `text` in lines at most `room` wide.
+fn wrapped(pen: &mut Pen, text: &str, face: Face, room: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+        if !line.is_empty() && pen.size(&tried, face).0 as f32 > room {
+            lines.push(std::mem::replace(&mut line, word.to_owned()));
+        } else {
+            line = tried;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// Evail Speedometer's small menu (2026-12-15), at an output `out_h` pixels high: the gauge's dark
 /// glass and light ink, an icon in a round badge for each vehicle function, switches, the rows'
 /// keys as keycaps, what the picked row does, and the menu's own keys as keycaps at the bottom.
@@ -926,8 +1071,10 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
     let k = (out_h as f32 / 1440.0).clamp(0.5, 3.0);
     let shown = m.rows.len().clamp(1, ROWS) as f32;
     let (head, list_top) = (36.0, 44.0);
-    let list_bottom = list_top + shown * MENU_ROW;
-    let text_h = 44.0;
+    let list_bottom = if m.small { head } else { list_top + shown * MENU_ROW };
+    // The text is as large as it must be to be read, and takes a line more on the smallest screens.
+    let text_lines = menu_text_lines(k);
+    let text_h = 6.0 + 19.0 * text_lines as f32;
     let foot = 34.0;
     let hf = (list_bottom + 8.0 + text_h + foot) * k;
     let (w, h) = ((MENU_W * k).round() as u32, hf.round() as u32);
@@ -944,7 +1091,9 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
     l.line((p(14.0), p(head)), (wf - p(14.0), p(head)), 1.0 * k, INK, 0.14);
 
     // The rows.
-    let (badge_r, label_x, right) = (p(11.0), p(46.0), wf - p(14.0));
+    // On a page without icons the labels stand at the edge.
+    let icons = m.rows.iter().any(|r| !r.icon.is_empty() || page_icon(&r.label));
+    let (badge_r, label_x, right) = (p(11.0), p(if icons { 46.0 } else { 18.0 }), wf - p(14.0));
     for (i, row) in m.rows.iter().enumerate().take(ROWS) {
         let top = p(list_top + i as f32 * MENU_ROW);
         let mid = top + p(MENU_ROW / 2.0);
@@ -967,8 +1116,41 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
                 l.round_rect(r, 3.0 * k, Some(1.5 * k), |_| (ink, 1.0));
                 l.line((bc.0 - badge_r * 0.35, bc.1 + badge_r * 0.15), (bc.0 + badge_r * 0.35, bc.1 + badge_r * 0.15), 1.5 * k, ink, 1.0);
             }
-            ("", "Units") => {
-                pen.text(&mut l, "123", Face::ui(9.5 * k, true), bc.0, bc.1, 0.5, ink, 1.0);
+            // Half of it filled: how it looks.
+            ("", "Look") => {
+                l.arc(bc, badge_r * 0.7, 1.6 * k, 0.0, 360.0, 1.0, |_| ink);
+                l.arc(bc, badge_r * 0.32, badge_r * 0.64, 270.0, 180.0, 1.0, |_| ink);
+            }
+            // An eye.
+            ("", "Visibility") => {
+                let (r, off) = (badge_r * 1.02, badge_r * 0.58);
+                l.arc((bc.0, bc.1 + off), r, 1.6 * k, 215.0, 110.0, 1.0, |_| ink);
+                l.arc((bc.0, bc.1 - off), r, 1.6 * k, 35.0, 110.0, 1.0, |_| ink);
+                l.circle(bc, badge_r * 0.24, ink, 1.0);
+            }
+            // A pin on the map.
+            ("", "Route") => {
+                let (top, r, tip) = ((bc.0, bc.1 - badge_r * 0.24), badge_r * 0.56, (bc.0, bc.1 + badge_r * 0.86));
+                l.arc(top, r, 1.7 * k, 150.0, 240.0, 1.0, |_| ink);
+                for side in [-1.0f32, 1.0] {
+                    l.line((top.0 + side * r * 0.866, top.1 + r * 0.5), tip, 1.7 * k, ink, 1.0);
+                }
+                l.circle(top, badge_r * 0.19, ink, 1.0);
+            }
+            // A steering wheel.
+            ("", "Vehicle") => {
+                l.arc(bc, badge_r * 0.74, 1.8 * k, 0.0, 360.0, 1.0, |_| ink);
+                for degrees in [0.0f32, 90.0, 180.0] {
+                    let (s, c) = degrees.to_radians().sin_cos();
+                    l.line(bc, (bc.0 + badge_r * 0.68 * c, bc.1 + badge_r * 0.68 * s), 1.8 * k, ink, 1.0);
+                }
+                l.circle(bc, badge_r * 0.22, ink, 1.0);
+            }
+            // Three lines, as a menu.
+            ("", "Menu key") => {
+                for y in [-0.42f32, 0.0, 0.42] {
+                    l.line((bc.0 - badge_r * 0.6, bc.1 + badge_r * y), (bc.0 + badge_r * 0.6, bc.1 + badge_r * y), 1.8 * k, ink, 1.0);
+                }
             }
             ("", _) => {}
             (name, _) => {
@@ -1011,7 +1193,7 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
         }
         if !row.detail.is_empty() {
             let face = Face::ui(13.0 * k, true);
-            let detail = pen.fitted(&row.detail, face, p(90.0));
+            let detail = pen.fitted(&row.detail, face, p(106.0));
             let w = pen.text(&mut l, &detail, face, end, mid, 1.0, deep(MENU_A), 1.0);
             end -= w + p(10.0);
         }
@@ -1019,7 +1201,7 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
         let label = pen.fitted(&row.label, face, (end - label_x).max(p(20.0)));
         pen.text(&mut l, &label, face, label_x, mid, 0.0, if picked { INK } else { mix(INK_SOFT, INK, 0.45) }, 1.0);
     }
-    if m.rows.is_empty() {
+    if m.rows.is_empty() && !m.small {
         pen.text(&mut l, "Nothing here", Face::ui(15.0 * k, false), label_x, p(list_top + MENU_ROW / 2.0), 0.0, INK_SOFT, 1.0);
     }
     // A thin bar at the right when not every row fits.
@@ -1032,26 +1214,16 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
 
     // What the picked row does, or a note in amber (asking for a key, a key that is taken).
     let y0 = p(list_bottom + 8.0);
-    l.line((p(14.0), y0 - p(4.0)), (wf - p(14.0), y0 - p(4.0)), 1.0 * k, INK, 0.14);
+    if !m.small {
+        l.line((p(14.0), y0 - p(4.0)), (wf - p(14.0), y0 - p(4.0)), 1.0 * k, INK, 0.14);
+    }
     let room = wf - p(30.0);
-    // Both on up to two lines, the second cut short when there is more.
+    // Both on up to so many lines, the last cut short when there is more.
     let (text, face, colour) =
         if m.note.is_empty() { (&m.description, Face::ui(12.5 * k, false), INK_SOFT) } else { (&m.note, Face::ui(13.0 * k, true), AMBER) };
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
-        if !line.is_empty() && pen.size(&tried, face).0 as f32 > room {
-            lines.push(std::mem::replace(&mut line, word.to_owned()));
-        } else {
-            line = tried;
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    for (n, text) in lines.iter().take(2).enumerate() {
-        let text = if n == 1 && lines.len() > 2 { pen.fitted(&lines[1..].join(" "), face, room) } else { pen.fitted(text, face, room) };
+    let lines = wrapped(&mut pen, text, face, room);
+    for (n, text) in lines.iter().take(text_lines).enumerate() {
+        let text = if n + 1 == text_lines && lines.len() > text_lines { pen.fitted(&lines[n..].join(" "), face, room) } else { pen.fitted(text, face, room) };
         pen.text(&mut l, &text, face, p(15.0), y0 + p(11.0 + 19.0 * n as f32), 0.0, colour, 1.0);
     }
 
@@ -1059,15 +1231,19 @@ pub fn render_menu(m: &super::list::ListMenu, out_h: u32) -> Option<Rgba> {
     let mid = h as f32 - p(foot / 2.0) - p(2.0);
     let (cap_face, word_face) = (Face::ui(11.0 * k, true), Face::ui(12.0 * k, true));
     let mut x = p(14.0);
+    let cap_w = |pen: &mut Pen, key: &str| (pen.size(cap_text(key), cap_face).0 as f32 + p(10.0)).max(p(22.0));
+    let used: f32 = m.keys.iter().map(|(key, what)| cap_w(&mut pen, key) + p(5.0) + pen.size(what, word_face).0 as f32).sum();
+    // Closer together when a key has a long name.
+    let gap = ((wf - p(28.0) - used) / m.keys.len().saturating_sub(1).max(1) as f32).clamp(p(3.0), p(12.0));
     for (key, what) in &m.keys {
         let cap = cap_text(key);
-        let cw = (pen.size(cap, cap_face).0 as f32 + p(10.0)).max(p(22.0));
+        let cw = cap_w(&mut pen, key);
         let rect = (x, mid - p(10.0), x + cw, mid + p(10.0));
         l.round_rect((rect.0, rect.1 + p(2.0), rect.2, rect.3 + p(2.0)), p(5.0), None, |_| (DARK, 0.5));
         l.round_rect(rect, p(5.0), None, |_| (PAPER, 0.92));
         pen.text(&mut l, cap, cap_face, x + cw / 2.0, mid, 0.5, DARK, 1.0);
         x += cw + p(5.0);
-        x += pen.text(&mut l, what, word_face, x, mid, 0.0, INK_SOFT, 1.0) + p(12.0);
+        x += pen.text(&mut l, what, word_face, x, mid, 0.0, INK_SOFT, 1.0) + gap;
     }
     Some(l.picture())
 }
@@ -1189,10 +1365,149 @@ mod tests {
                 assert!(a.pixels != b.pixels, "kind {kind}: each shows");
             }
         }
-        // No other style shows them.
-        for style in [STANDARD, MINIMAL, WINDSHIELD] {
-            let (a, b) = (render(&Gauge { style, ..driven(2) }, 1440).unwrap(), render(&Gauge { style, fuel: None, engine: None, nitrous: None, ..driven(2) }, 1440).unwrap());
-            assert!(a.pixels == b.pixels, "style {style}");
+        // The Windshield has them too, as thin lines.
+        let thin = |g: Gauge| render(&Gauge { style: WINDSHIELD, ..g }, 1440).unwrap();
+        for other in [Gauge { fuel: Some(5), ..driven(2) }, Gauge { engine: Some(10), ..driven(2) }, Gauge { nitrous: None, ..driven(2) }, Gauge { boosting: true, ..driven(2) }] {
+            assert!(thin(driven(2)).pixels != thin(other).pixels);
+        }
+        // The Standard style has the petrol and the engine, Minimal none.
+        for kind in [2, 11] {
+            let of = |style: u32, g: Gauge| render(&Gauge { style, ..g }, 1440).unwrap();
+            let bare = Gauge { fuel: None, engine: None, nitrous: None, ..driven(kind) };
+            let all = of(STANDARD, driven(kind));
+            assert_eq!(all.height, of(STANDARD, bare.clone()).height + 28, "kind {kind}: a strip under it");
+            for other in [Gauge { fuel: Some(5), ..driven(kind) }, Gauge { engine: Some(10), ..driven(kind) }, Gauge { electric: true, ..driven(kind) }] {
+                assert!(all.pixels != of(STANDARD, other).pixels, "kind {kind}: each shows");
+            }
+            assert!(all.pixels == of(STANDARD, Gauge { nitrous: None, ..driven(kind) }).pixels, "kind {kind}: no nitrous");
+            assert!(of(MINIMAL, driven(kind)).pixels == of(MINIMAL, bare).pixels, "kind {kind}: Minimal");
+        }
+    }
+
+    /// An electric car has a battery, and no gears to shift between: its motor turns fastest at top speed.
+    #[test]
+    fn an_electric_car_has_a_battery_and_no_shift_light() {
+        let pixels = |g: &Gauge| render(g, 1440).expect("drawn").pixels;
+        for style in [DASHBOARD, WINDSHIELD] {
+            let petrol = Gauge { style, gear: None, nitrous: None, ..driven(2) };
+            assert!(pixels(&petrol) != pixels(&Gauge { electric: true, ..petrol.clone() }), "style {style}: its own icon");
+        }
+        // Red in the middle of the rev counter, where the light is.
+        let lit = |gear: Option<i32>, rpm: u32| {
+            let p = render(&Gauge { style: DASHBOARD, gear, rpm: Some(rpm), ..driven(2) }, 1440).expect("drawn");
+            let px = p.pixels[(97 * p.width + p.width - 112) as usize];
+            px[0] > 180 && px[1] < 120
+        };
+        assert!(lit(Some(3), 7100) && !lit(Some(3), 5400), "a petrol car");
+        assert!(!lit(None, 7100) && !lit(Some(-1), 7100), "an electric one, and backing up");
+        assert_eq!(gear_text(&Gauge { gear: None, kmh: 0, flags: ENGINE_ON, ..car() }).0, "D");
+    }
+
+    /// An electric car's power takes the place of the revs, in a plate as tall: the car's colours on one side of the
+    /// zero, green on the other.
+    #[test]
+    fn an_electric_cars_power_stands_where_the_revs_did() {
+        let of = |style: u32, power: i8| render(&Gauge { style, electric: true, gear: None, nitrous: None, power: Some(power), ..driven(2) }, 1440).expect("drawn");
+        for style in [STANDARD, DASHBOARD, WINDSHIELD] {
+            let revs = render(&Gauge { style, electric: true, gear: None, nitrous: None, ..driven(2) }, 1440).expect("drawn");
+            let all = [-100, -40, 0, 40, 100].map(|p| of(style, p));
+            for (i, p) in all.iter().enumerate() {
+                assert_eq!((p.width, p.height), (revs.width, revs.height), "style {style}");
+                assert!(all[..i].iter().all(|q| q.pixels != p.pixels), "style {style}: each shows");
+            }
+        }
+        // On the Standard plate's strip, past the zero and before it.
+        let lit = |power: i8, x: u32| {
+            let p = of(STANDARD, power);
+            p.pixels[(211 * p.width + x) as usize]
+        };
+        let green = |px: [u8; 4]| px[3] > 200 && px[1] > px[0].saturating_add(60);
+        assert!(green(lit(-100, 24)) && !green(lit(-40, 24)) && green(lit(-40, 58)), "braking fills from the zero to the left");
+        assert!(lit(100, 270)[3] > 200 && lit(40, 270)[3] < 120 && lit(40, 120)[3] > 200 && lit(-40, 120)[3] < 120, "pulling, to the right");
+        assert!((power_at(-100), power_at(0), power_at(100)) == (0.0, NO_POWER, 1.0));
+    }
+
+    #[test]
+    fn in_park_it_says_p() {
+        let g = |flags: u32, gear: Option<i32>| gear_text(&Gauge { kmh: 0, flags, gear, ..car() }).0;
+        assert_eq!(g(ENGINE_ON | IN_PARK, Some(1)), "P");
+        assert_eq!(g(ENGINE_ON | IN_PARK, None), "P");
+        assert_eq!(g(ENGINE_ON | IN_PARK, Some(-1)), "P", "backed into its place");
+        assert_eq!(g(ENGINE_ON, Some(-1)), "R", "on its way back, at a stand");
+        assert_eq!(g(IN_PARK, Some(1)), "OFF");
+        assert_eq!(g(ENGINE_ON | REVERSING | IN_PARK, Some(1)), "R");
+        assert_eq!(g(ENGINE_ON, None), "D");
+    }
+
+    /// Every style has a lamp for a door, a tyre, the trunk and the hood; one that is off leaves no trace in the
+    /// Standard style.
+    #[test]
+    fn a_lamp_for_what_stands_open() {
+        for (kind, bits) in [(2, &[8u32, 16, 512, 1024][..]), (MOTORCYCLE, &[1024])] {
+            for style in [STANDARD, MINIMAL, DASHBOARD, WINDSHIELD] {
+                let of = |functions: u32| render(&Gauge { style, functions, ..driven(kind) }, 1440).unwrap();
+                let dark = of(0);
+                for &bit in bits {
+                    let on = of(bit);
+                    assert_eq!((on.width, on.height), (dark.width, dark.height));
+                    assert!(on.pixels != dark.pixels, "kind {kind}, style {style}: {bit}");
+                }
+            }
+            let of = |functions: u32| render(&Gauge { functions, ..driven(kind) }, 1440).unwrap().pixels;
+            assert!(of(1 | 4 | 32 | 64) == of(0), "kind {kind}: the others are not in the Standard style");
+        }
+    }
+
+    /// How long one drawing takes at 4K, in milliseconds (`--nocapture`, release): said, not judged.
+    #[test]
+    fn how_long_a_drawing_takes() {
+        for (name, kind, style) in [("car, Standard", 2, STANDARD), ("motorcycle, Standard", MOTORCYCLE, STANDARD), ("motorcycle, Dashboard", MOTORCYCLE, DASHBOARD), ("car, Dashboard", 2, DASHBOARD), ("car, Windshield", 2, WINDSHIELD), ("motorcycle, Windshield", MOTORCYCLE, WINDSHIELD)] {
+            let g = |n: u32| Gauge { style, kmh: 100 + n, roll: (kind == MOTORCYCLE).then_some(n as i16), ..driven(kind) };
+            render(&g(99), 2160);
+            let from = std::time::Instant::now();
+            for n in 0..20 {
+                assert!(render(&g(n), 2160).is_some());
+            }
+            eprintln!("{name}: {:.2} ms", from.elapsed().as_secs_f64() * 50.0);
+        }
+    }
+
+    #[test]
+    fn only_a_motorcycle_leans() {
+        let drawn = |kind: u32, style: u32, roll: i16| render(&Gauge { style, roll: Some(roll), ..driven(kind) }, 1440).unwrap().pixels;
+        for style in [STANDARD, DASHBOARD, WINDSHIELD] {
+            assert!(drawn(MOTORCYCLE, style, 0) != drawn(MOTORCYCLE, style, 35), "style {style}");
+            assert!(drawn(MOTORCYCLE, style, -35) != drawn(MOTORCYCLE, style, 35), "style {style}: to its side");
+            assert!(drawn(2, style, 0) == drawn(2, style, 35), "style {style}: a car");
+        }
+        // On the Standard plate: lit on the side it leans to.
+        let lit = |roll: i16, x: u32| {
+            let p = render(&Gauge { roll: Some(roll), ..driven(MOTORCYCLE) }, 1440).unwrap();
+            p.pixels[(54 * p.width + x) as usize][3] > 200
+        };
+        assert!(lit(40, 206) && !lit(40, 182), "right");
+        assert!(lit(-40, 182) && !lit(-40, 206), "left");
+    }
+
+    /// A turn signal lights its own side, the hazard lights both; what blinks leaves the others where they are.
+    #[test]
+    fn the_turn_signals_have_a_side_each() {
+        let drawn = |style: u32, functions: u32, blink: bool| render(&Gauge { style, functions, blink, ..driven(2) }, 1440).unwrap();
+        // The two arrows between the Dashboard's dials.
+        let green = |functions: u32, blink: bool| {
+            let p = drawn(DASHBOARD, functions, blink);
+            [220u32, 299].map(|x| {
+                let px = p.pixels[(62 * p.width + x) as usize];
+                px[1] > 150 && px[0] < 140
+            })
+        };
+        assert_eq!((green(128, true), green(256, true), green(2, true)), ([true, false], [false, true], [true, true]));
+        assert_eq!((green(128 | 256 | 2, false), green(0, true)), ([false; 2], [false; 2]));
+        for style in [MINIMAL, WINDSHIELD] {
+            assert!(drawn(style, 128, true).pixels != drawn(style, 256, true).pixels, "style {style}");
+            let (all, dark) = (drawn(style, 1 | 2 | 32, true), drawn(style, 1 | 2 | 32, false));
+            let gone = all.pixels.iter().zip(&dark.pixels).filter(|(a, d)| a[3] < d[3]).count();
+            assert_eq!(gone, 0, "style {style}: nothing moves as the hazard light goes dark");
         }
     }
 
@@ -1220,10 +1535,20 @@ mod tests {
             ("bil-rodt", Gauge { route: Some(route::Directions { color: 0xF0_5AB4, left: "850 m".into(), turn: Some((180, "40 m".into())) }), kind: 5, name: "Dubsta".into(), kmh: 0, top_kmh: 172, gear: Some(1), rpm: Some(6050), redline: 5952, functions: 8 | 32, fuel: Some(9), engine: Some(44), nitrous: None, ..driven(5) }),
             ("bil-nitro", Gauge { route: None, kind: 3, name: "Comet".into(), kmh: 243, top_kmh: 310, gear: Some(6), rpm: Some(6900), functions: 0, fuel: Some(31), engine: Some(22), nitrous: Some(46), boosting: true, ..driven(3) }),
             ("motorsykkel", Gauge { route: Some(route::Directions { color: 0xA0_6AF0, left: "12 km".into(), turn: Some((-45, "700 m".into())) }), kind: 11, name: "Sanchez".into(), kmh: 142, top_kmh: 210, gear: Some(4), rpm: Some(8200), redline: 10500, functions: 1, ..driven(11) }),
+            ("motorsykkel-sving", Gauge { route: None, kind: 11, name: "Sanchez".into(), kmh: 78, top_kmh: 210, gear: Some(3), rpm: Some(6100), redline: 10500, functions: 256, roll: Some(38), nitrous: None, ..driven(11) }),
+            ("bil-blink", Gauge { route: None, kind: 1, name: "Sentinel".into(), kmh: 54, top_kmh: 240, gear: Some(2), rpm: Some(3400), functions: 1 | 128, fuel: Some(18), nitrous: None, ..driven(1) }),
+            ("elbil", Gauge { route: None, kind: 3, name: "Neon".into(), kmh: 112, top_kmh: 250, gear: None, rpm: Some(8600), redline: 9000, functions: 1, fuel: Some(75), nitrous: None, electric: true, ..driven(3) }),
             ("sykkel", Gauge { route: Some(route::Directions { color: 0x40_D8E8, left: "180 m".into(), turn: None }), kind: 12, name: "BMX".into(), kmh: 23, top_kmh: 38, functions: 0, ..driven(12) }),
             ("baat", Gauge { kind: 13, name: "Squalo".into(), kmh: 61, top_kmh: 95, heading: 32, functions: 0, ..driven(13) }),
             ("fly", Gauge { kind: 16, name: "Dodo".into(), kmh: 310, top_kmh: 420, heading: 85, height_m: Some(640), functions: 0, ..driven(16) }),
         ];
+        let electric = Gauge { route: None, kind: 3, name: "Neon".into(), kmh: 0, top_kmh: 250, gear: None, rpm: Some(0), redline: 9000, functions: 0, fuel: Some(75), engine: Some(100), nitrous: None, electric: true, power: Some(0), ..driven(3) };
+        let mut vehicles = vehicles.to_vec();
+        vehicles.push(("elbil-kjorer", Gauge { kmh: 87, power: Some(62), functions: 1, ..electric.clone() }));
+        vehicles.push(("elbil-bremser", Gauge { kmh: 64, power: Some(-60), ..electric.clone() }));
+        vehicles.push(("elbil-parkert", Gauge { flags: ENGINE_ON | IN_PARK, functions: 8 | 512, ..electric }));
+        vehicles.push(("bil-punktert", Gauge { route: None, name: "Banshee".into(), functions: 16 | 1024, ..driven(2) }));
+        vehicles.push(("motorsykkel-punktert", Gauge { route: None, name: "Sanchez".into(), kmh: 142, functions: 1024, roll: Some(14), ..driven(MOTORCYCLE) }));
         for (style, name) in [(STANDARD, "standard"), (MINIMAL, "minimal"), (DASHBOARD, "dashboard"), (WINDSHIELD, "windshield")] {
             for (vehicle, g) in &vehicles {
                 let p = render(&Gauge { style, ..g.clone() }, 1440).expect("drawn");
@@ -1251,6 +1576,25 @@ mod tests {
     }
 
     /// A hint of `keys` for the function drawn as `icon`.
+    /// With MENU_TEXTS naming a file: the lines of it that do not fit under the menu's rows, for each height.
+    #[test]
+    fn menu_texts_fit() {
+        let Ok(file) = std::env::var("MENU_TEXTS") else { return };
+        let texts = std::fs::read_to_string(file).expect("the texts");
+        let mut wrong = Vec::new();
+        for h in (720..=3300).step_by(12) {
+            let k = (h as f32 / 1440.0).clamp(0.5, 3.0);
+            let room = (MENU_W * k).round() - 30.0 * k;
+            for t in texts.lines().filter(|t| !t.is_empty()) {
+                let n = wrapped(&mut Pen, t, Face::ui(12.5 * k, false), room).len();
+                if n > menu_text_lines(k) {
+                    wrong.push(format!("{h}: {n} lines: {t}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} do not fit:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     fn hint(keys: &[&str], icon: &str, on: Option<bool>) -> Hint {
         Hint { keys: keys.iter().map(|k| (*k).to_owned()).collect(), icon: icon.to_owned(), on, label: icon.to_owned() }
     }
@@ -1286,6 +1630,22 @@ mod tests {
             render(&Gauge { keys: car_keys(), kmh: v, ..car() }, 1440).expect("drawn");
         }
         eprintln!("gauge with keys: {:.2} ms a draw", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
+    }
+
+    /// The panel stands in one column with the gauge, but is no wider than its keys need where there are few.
+    #[test]
+    fn a_panel_of_few_keys_is_narrow() {
+        for k in [0.5, 1.0, 1.5, 2.0] {
+            let wide = (300.0 * k) as u32;
+            let width = |keys: &[Hint]| {
+                let mut on = Sheet::default();
+                draw_keys(keys, wide, k, &mut on).expect("drawn").w as u32
+            };
+            assert_eq!(width(&car_keys()), wide, "a car's, at {k}");
+            assert_eq!(width(&car_keys()[..4]), wide, "a motorcycle's, at {k}");
+            let one = width(&car_keys()[7..]);
+            assert!(one < wide / 3, "a helicopter's one key: {one} of {wide}, at {k}");
+        }
     }
 
     /// With GAUGE_PREVIEW_DIR set: each kind drawn at 1440p into `<kind>.rgba` (width, height as
@@ -1356,6 +1716,27 @@ mod tests {
         eprintln!("speedometer menu: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(drawn.width, 300);
         let Ok(dir) = std::env::var("GAUGE_PREVIEW_DIR") else { return };
+        // The pages of 2026-12-28, as the mod has them.
+        let (on, off) = (ListKind::Toggle(true), ListKind::Toggle(false));
+        let set = |label: &str, detail: &str| row(label, ListKind::Action, "", "", detail);
+        let does = |label: &str, key: &str, icon: &str| row(label, ListKind::Action, key, icon, "");
+        let pages: [(&str, &str, Vec<ListRow>, usize, &str, &[(&str, &str)]); 5] = [
+            ("meny-side0", "Evail's DriveHUD", vec![row("Speedometer", on, "", "", ""), row("Look", ListKind::Submenu, "", "", ""), row("Visibility", ListKind::Submenu, "", "", ""), row("Route", ListKind::Submenu, "", "", ""), row("Vehicle", ListKind::Submenu, "", "", ""), does("Menu key", "F3", "")],
+                1, "Style, background, size, position and units.", &[("Enter", "open"), ("F3", "close")]),
+            ("meny-side1", "Look", vec![set("Style", "Windshield"), set("Background", "Clear"), set("Size", "Normal"), set("Position", "Bottom right"), set("Units", "km/h")],
+                0, "Numbers on the screen without a box, with fuel, engine and nitrous.", &[("Enter", "select"), ("Tab", "set key"), ("Esc", "back")]),
+            ("meny-side2", "Visibility", vec![row("Hide in first person", on, "", "", ""), set("Fade when parked", "Dim"), row("Clean screen", off, "", "", "")],
+                1, "Dims or hides the speedometer after a few seconds at a standstill. It is back as you drive.", &[("Enter", "select"), ("Tab", "set key"), ("Esc", "back")]),
+            ("meny-side3", "Route", vec![row("Route in HUD", on, "", "", ""), row("Route in world", on, "", "", ""), set("Arrows", "Three")],
+                2, "How many arrows Route in world shows at a turn: a full row, three, or one big one.", &[("Enter", "select"), ("Tab", "set key"), ("Esc", "back")]),
+            ("meny-side4", "Vehicle", vec![row("Key panel", on, "", "", ""), does("High beams", "1", "highbeam"), does("Hazard lights", "2", "hazard"), does("Windows", "3", "windows"), does("Trunk", "4", "trunk"), does("Hood", "5", "hood"), does("Lock doors", "6", "lock"), does("Engine", "7", "engine")],
+                2, "Both indicators blinking, or off. Tab: change its key.", &[("Enter", "select"), ("Tab", "set key"), ("Esc", "back")]),
+        ];
+        for (file, title, rows, at, told, k) in pages {
+            let p = render_menu(&ListMenu { title: title.into(), total: rows.len(), rows, highlighted: Some(at), description: told.into(), keys: keys(k), ..menu.clone() }, 1440).expect("drawn");
+            let head = [p.width.to_le_bytes(), p.height.to_le_bytes()].concat();
+            std::fs::write(std::path::Path::new(&dir).join(format!("{file}.rgba")), [&head[..], p.pixels.as_flattened()].concat()).expect("written");
+        }
         // Double size, for the PortWatch banner.
         let big = render(&Gauge { kind: 2, kmh: 214, top_kmh: 296, gear: Some(6), rpm: Some(6300), redline: 7200, flags: ENGINE_ON, name: "Banshee".into(), keys: car_keys(), ..car() }, 2880).expect("drawn");
         let mph = render(&Gauge { kind: 2, kmh: 187, top_kmh: 296, gear: Some(5), rpm: Some(5400), redline: 7200, flags: ENGINE_ON | MPH, name: "Banshee".into(), keys: car_keys(), ..car() }, 1440).expect("drawn");

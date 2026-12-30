@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDeviceAndSwapChain, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, Interface, w};
 
@@ -561,6 +561,10 @@ fn draw(this: *mut c_void) -> bool {
         set_backs(&kept);
     }
     let Some(c) = kept.iter_mut().find(|c| c.at == at) else { return false };
+    let mut client = RECT::default();
+    // SAFETY: plain queries on the swap chain and its window.
+    let _ = unsafe { chain3.GetHwnd().and_then(|window| GetClientRect(window, &mut client)) };
+    super::set_window([client.right - client.left, client.bottom - client.top].map(|n| n.max(0) as u32));
     OUT_FORMAT.store(desc.Format.0, Ordering::Release);
     OUT_W.store(desc.Width, Ordering::Release);
     OUT_H.store(desc.Height, Ordering::Release);
@@ -696,7 +700,8 @@ type CopyFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
 static COPY: AtomicUsize = AtomicUsize::new(0);
 /// What the gauges drawn under the interface drew from (the lists are vodka's).
 static UNDER_HELD: Mutex<Kept<ID3D12Resource>> = Mutex::new(Kept::new());
-const UNDER_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Of these there are some twenty a second, of up to 8 MB each on a 4K screen.
+const UNDER_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Hooks the command lists' `CopyResource` (slot 17), found on a list of our own on the game's
 /// device. vodka puts each picture into the swap chain's buffer with it, and then draws the game's
@@ -838,8 +843,8 @@ enum Whose {
 fn whose_file(file: &str, module: usize) -> Whose {
     match file {
         "d3d12.dll" | "d3d12core.dll" | "d3d12sdklayers.dll" | "sl.interposer.dll" => Whose::Passed,
-        // The port, where the exe is the game itself (larp-more-better v0.9.0 and later).
-        crate::input::RUNTIME => Whose::App,
+        // The port, where the exe is the game itself.
+        _ if crate::port::is_library(file) => Whose::App,
         _ if ["sl.", "nvngx", "_nvngx", "amd_fidelityfx", "ffx_", "libxe"].iter().any(|p| file.starts_with(p)) => Whose::Maker,
         _ => Whose::Layer(module),
     }
@@ -990,7 +995,7 @@ unsafe extern "system" fn copy_resource(list: *mut c_void, dst: *mut c_void, src
         match kept.last().filter(|(_, last)| *last == held) {
             // The same picture as in the last frame.
             Some((at, _)) => *at = now,
-            None => kept.keep(now, held, UNDER_KEPT, 16),
+            None => kept.keep(now, held, UNDER_KEPT, 8),
         }
     }
     // The look's first copy of the corner, with the gauge on it (or not), before the game's
