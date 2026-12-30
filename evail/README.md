@@ -1,7 +1,7 @@
 # Evail's DriveHUD source
 
 The part of DriveHUD that runs in the game, as a mod on the Z-ROX 0.2.7 runtime (GPL-3.0-or-later).
-`drivehud.dll` (in `drivehud/`, one folder up) carries it and links it into the game when vodka starts.
+`drivehud.dll` (in `drivehud/`, one folder up) carries it and links it into the game when the port starts.
 See the README one folder up for how to build it.
 
 - `crates/zrox`, `crates/zrox-rt`, `crates/zrox-layout`: the mod runtime and the game's layout tables.

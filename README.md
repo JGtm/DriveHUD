@@ -205,7 +205,7 @@ is open, the game gets neither the keyboard, the mouse nor the controller.
 ## Credits
 
 - **Z-ROX 0.2.7** (GPL-3.0-or-later): the mod runtime DriveHUD runs on (`evail/`), and the way a mod is linked into the game.
-- **vodka** by skuza (GPL-3.0), a fork of **larp**: the port DriveHUD is made for.
+- **vodka** by skuza (GPL-3.0), a fork of **larp**: the port DriveHUD was first made for.
 - **[MinHook](https://github.com/TsudaKageyu/minhook)** by Tsuda Kageyu (BSD-2-Clause): the hooks, built into `drivehud.dll` (`drivehud/minhook`).
 - **[CptnTrainer](https://github.com/CptnMathh/CptnTrainer)** by CptnMathh (GPL-3.0-or-later): the vehicle list and the way the game's commands are called.
 - **[GPS Heads-Up Display](https://github.com/garuspl/gta6-gps-hud)** by garuspl, a mod for VISE that had the route as arrows on the road first: which of the game's own markers they are, and where the route lies in memory, were learned from it. No code from it is used here.
